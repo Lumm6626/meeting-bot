@@ -527,3 +527,29 @@ def test_latency_tuning_defaults_and_overrides(tmp_path, monkeypatch):
     assert s.vad_silence_ms == 480
     assert s.translate_context_segments == 4
     assert s.translate_model_fast == "deepseek-v4-flash"
+
+
+def test_translate_model_default_is_v41_flash(tmp_path, monkeypatch):
+    """默认翻译模型 = deepseek-v4.1-flash（便宜够用）；纪要仍默认 v4-pro。
+
+    旧默认 deepseek-v4-flash 在 OpenCode 上根本不存在（400 Model isn't included），
+    这里顺手把「默认值本身能不能用」固化下来。
+    """
+    _clean_env(monkeypatch)
+    env = tmp_path / ".env"
+    env.write_text("OPENCODE_API_KEY=sk-test123\n", encoding="utf-8")
+    s = load_settings(env)
+    assert s.translate_model == "deepseek-v4.1-flash"
+    assert s.minutes_model == "deepseek-v4-pro"
+
+
+def test_background_after_stop_default_and_switch(tmp_path, monkeypatch):
+    """BACKGROUND_AFTER_STOP 默认开（结束后收起界面后台整理）；false 可关。"""
+    _clean_env(monkeypatch)
+    env = tmp_path / ".env"
+    env.write_text("OPENCODE_API_KEY=sk-test123\n", encoding="utf-8")
+    assert load_settings(env).background_after_stop is True
+
+    env.write_text("OPENCODE_API_KEY=sk-test123\nBACKGROUND_AFTER_STOP=false\n",
+                   encoding="utf-8")
+    assert load_settings(env).background_after_stop is False

@@ -222,6 +222,9 @@ OFFLINE_NO_AUDIO = "[提示] 未保存录音（SAVE_AUDIO=false），跳过会�
 FAST_DIARIZE_TIMEOUT = 900.0          # 兜底超时（89 分钟的会实测 2.6 分钟）
 FAST_DIARIZE_STATUS = "正在快速识别发言人（约 1~3 分钟，纪要会直接带名字）…"
 FAST_DIARIZE_DONE = "发言人已识别：{speakers} 人（认出熟人 {named} 位）"
+# 结束后转入后台时发的托盘气泡（窗口已收起，这是用户唯一看得见的进度提示）
+BACKGROUND_HINT = ("正在后台整理逐字稿和会议纪要（快速认人约 1~3 分钟），"
+                   "完成后会再提示你。点托盘图标可打开窗口。")
 # 声纹计算的硬上限：模型要下载 / 网络卡住 / CPU 太慢时，绝不能拖着不导出产物。
 # 冷启动（import torch + 加载 wespeaker + 每人 ≤60 秒音频）实测 20 秒内，留足余量。
 VOICEPRINT_TIMEOUT = 120.0
@@ -596,6 +599,9 @@ class MainWindow(QMainWindow):
         self._quitting = False
         # 「录制继续中」的托盘气泡只发一次（窗口恢复后重置，下次收起还能再提示）
         self._tray_hint_shown = False
+        # 窗口是否是「被刻意收进托盘」的（结束后转后台 / 开会时关窗）。收尾完成时据此
+        # 决定弹对话框还是只发托盘气泡——不能用 isVisible()：那在离屏/未 show 时也是 False。
+        self._hidden_to_tray = False
 
         central = QWidget()
         central.setObjectName("central")
@@ -824,6 +830,7 @@ class MainWindow(QMainWindow):
     def showEvent(self, e) -> None:
         """窗口重新出现（点托盘 / 点任务栏）：重新武装「录制继续中」的托盘提示。"""
         self._tray_hint_shown = False
+        self._hidden_to_tray = False
         super().showEvent(e)
 
     def _tray_notify(self, title: str, msg: str) -> None:
@@ -1345,11 +1352,37 @@ class MainWindow(QMainWindow):
         # ③ 声纹学习：新名字入库；若与本次自动匹配的建议不同，还要剔除那条误样本
         self._learn_rename(label, name)
 
+    def _enter_background(self) -> None:
+        """结束录制后收起界面：字幕浮窗关掉，主窗口收进托盘，整理在后台静默进行。
+
+        字幕浮窗一旦停止录制就再也没有新字幕 —— 留在桌面上只会挡住别的工作；
+        主窗口收起后，快速认人 / 生成纪要 / 写文件全在后台线程跑，完成时只用
+        托盘气泡提示（不弹模态框抢焦点）。
+
+        只在 GUI 线程调用（``_stop()`` 开头）。没有托盘（远程会话 / 桌面 shell 重启）
+        时**不**收主窗口：否则用户连怎么叫回来都不知道。
+        """
+        try:
+            self.subtitle.hide()
+        except Exception:
+            pass          # 浮窗异常不能影响收尾主流程
+        if not getattr(self.settings, "background_after_stop", True):
+            return
+        tray = getattr(self, "tray", None)
+        visible = getattr(tray, "isVisible", None)
+        if tray is None or not (visible() if callable(visible) else True):
+            return
+        self._hidden_to_tray = True
+        self.hide()
+        self._tray_notify("会议已结束", BACKGROUND_HINT)
+
     def _stop(self):
         if not self.recorder:
             return
         self.stop_btn.setEnabled(False)
         self.status.setText("正在收尾（补译 + 生成纪要）…")
+        # 先收起界面再开线程：用户点完「结束」就腾出桌面（后台静默整理）
+        self._enter_background()
         # Qt 控件只能在 GUI 线程访问：标题在主线程取值、recorder 取快照，
         # finish() 线程内不再触碰任何控件，也不再动态查 self.recorder。
         title_hint = self.title_input.text().strip()
@@ -2300,13 +2333,15 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         if not self._quitting:
-            if ok:
-                QMessageBox.information(self, "完成", msg)
-            else:
-                QMessageBox.critical(self, "导出失败", msg)
-            # 窗口可能已收进托盘：不强行 show()（会打断用户），弹窗本身仍会显示；
-            # 再补一条托盘气泡（带产物路径），免得用户没看到弹窗以为还没结束。
-            if not self.isVisible() and msg:
+            # 窗口可见（用户就在界面前）：照旧弹框，产物路径一目了然；
+            # 窗口已收进托盘（结束后转后台 / 开会中关过窗）：**不弹模态框** —— 它会
+            # 直接跳到桌面最前面抢焦点，正是用户说的「别影响其他工作」。改用托盘气泡。
+            if not self._hidden_to_tray:
+                if ok:
+                    QMessageBox.information(self, "完成", msg)
+                else:
+                    QMessageBox.critical(self, "导出失败", msg)
+            elif msg:
                 self._tray_notify("纪要已生成" if ok else "导出失败",
                                   _notice_line(msg))
         session = getattr(self, "_last_session", None)
@@ -2327,6 +2362,7 @@ class MainWindow(QMainWindow):
         """
         if getattr(self.settings, "close_to_tray", True):
             e.ignore()
+            self._hidden_to_tray = True
             self.hide()
             if (self._is_recording() and not self._tray_hint_shown
                     and not self._quitting):

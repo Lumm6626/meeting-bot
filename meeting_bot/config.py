@@ -83,6 +83,11 @@ class Settings:
     # 说话人标注继续在后台跑，真正退出只在托盘菜单；false = 旧行为（关闭即退出，
     # 录制中先确认并保存产物）
     close_to_tray: bool = True
+    # 结束后转入后台（BACKGROUND_AFTER_STOP）：点「结束并生成纪要」后立刻收起字幕浮窗
+    # （录制结束就没有新字幕了，留着只是挡屏幕），并把主窗口收进托盘，整理逐字稿 /
+    # 纪要全在后台静默进行；完成时只用托盘气泡提示，不弹模态框抢焦点。false = 老行为
+    # （窗口留在桌面上，完成时弹「完成」对话框）。
+    background_after_stop: bool = True
     # 录制落盘音频（SAVE_AUDIO）：整场 16kHz 单声道 wav 写进 <output_dir>/.recording/，
     # 约 115MB/小时。会后离线标注说话人要用它；关掉则只能拿实时标注（更慢、更迟）。
     save_audio: bool = True
@@ -247,7 +252,7 @@ def load_settings(env_path: Path | None = None) -> Settings:
     return Settings(
         opencode_base_url=(os.getenv("OPENCODE_BASE_URL") or "https://opencode.ai/zen/go/v1").rstrip("/"),
         opencode_api_key=key,
-        translate_model=os.getenv("TRANSLATE_MODEL") or "deepseek-v4-flash",
+        translate_model=os.getenv("TRANSLATE_MODEL") or "deepseek-v4.1-flash",
         minutes_model=os.getenv("MINUTES_MODEL") or "deepseek-v4-pro",
         whisper_model=os.getenv("WHISPER_MODEL") or "small",
         hf_token=_clean_hf_token(
@@ -272,6 +277,7 @@ def load_settings(env_path: Path | None = None) -> Settings:
         minutes_template=template,
         subtitle_mode=subtitle_mode,
         close_to_tray=_bool_env("CLOSE_TO_TRAY", True),
+        background_after_stop=_bool_env("BACKGROUND_AFTER_STOP", True),
         save_audio=_bool_env("SAVE_AUDIO", True),
         offline_diarize=_bool_env("OFFLINE_DIARIZE", True),
         fast_diarize=_bool_env("FAST_DIARIZE", True),

@@ -95,8 +95,12 @@ class FakeTray:
 # ---------------------------------------------------------------------------
 
 def _settings(tmp_path, audio_source: str = "both") -> Settings:
-    return Settings("https://example.invalid/v1", "sk-fake", "m1", "m2", "medium",
-                    "", tmp_path / "会议记录", tmp_path, audio_source=audio_source)
+    # background_after_stop=False：这些用例大多断言「结束后弹完成/失败对话框」，
+    # 也就是窗口留在桌面上的老语义。后台静默那套行为在专门用例里显式打开。
+    return dataclasses.replace(
+        Settings("https://example.invalid/v1", "sk-fake", "m1", "m2", "medium",
+                 "", tmp_path / "会议记录", tmp_path, audio_source=audio_source),
+        background_after_stop=False)
 
 
 @pytest.fixture(scope="module")
@@ -179,6 +183,18 @@ def win(qapp, tmp_path):
         w.recorder = None
         w.start_btn.setEnabled(True)
         w.hide()
+        # 每个用例都会建一个 MainWindow（连带一个字幕浮窗与其 QTimer）。不销毁的话
+        # 80+ 个残留浮窗的定时器会一直挂在事件循环上，后面的 QWidget 用例光跑
+        # processEvents() 就要几十秒（表现为「测试卡死」）。
+        try:
+            sub = getattr(w, "subtitle", None)
+            if sub is not None:
+                sub.hide()
+                sub.deleteLater()
+            w.deleteLater()
+            qapp.processEvents()
+        except Exception:
+            pass
 
 
 @pytest.fixture
@@ -2403,3 +2419,84 @@ def test_next_speaker_index_avoids_collision(win):
     recorder.store.register_label("SPEAKER_07")
     assert appmod.MainWindow._next_speaker_index(recorder.store) == 8
     assert appmod.MainWindow._next_speaker_index(TranscriptStore()) == 0
+
+
+# ---------------------------------------------------------------------------
+# a3. 结束后转入后台：字幕浮窗关掉、主窗口进托盘、完成只发气泡
+# ---------------------------------------------------------------------------
+
+def _background_settings(win):
+    return dataclasses.replace(win.settings, background_after_stop=True)
+
+
+def test_stop_hides_subtitle_and_sends_window_to_tray(
+        win, qapp, dialogs, monkeypatch, tmp_path):
+    """点「结束」→ 字幕浮窗与主窗口立刻收起，整理在后台静默进行。
+
+    用户诉求：结束后别让窗口留在桌面上影响其他工作。断言四件事：
+    ① 字幕浮窗被隐藏；② 主窗口进托盘；③ 发一条「会议已结束」气泡说明在后台整理；
+    ④ 完成后**不弹模态框**（只补一条带产物路径的气泡）。
+    """
+    exports, export_threads = [], []
+    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
+    monkeypatch.setattr(appmod.MainWindow, "_fast_identify", lambda self, rec: None)
+    win.settings = _background_settings(win)
+    tray = FakeTray.instances[-1] if FakeTray.instances else win.tray
+
+    recorder = _DiarizableRecorder(_write_wav(tmp_path))
+    _prepare_recording(win, recorder)
+    win.subtitle.show()                    # 模拟「正在显示字幕」
+    tray.messages.clear()
+
+    win._stop()
+
+    # ① ②：界面立刻收起（不等导出）
+    assert not win.subtitle.isVisible()
+    assert not win.isVisible()
+    # ③：气泡告诉用户「在后台整理」
+    assert any("后台整理" in msg for _title, msg in tray.messages), tray.messages
+
+    assert _pump_until(qapp, lambda: bool(exports), timeout=15.0)
+    _pump_until(qapp, lambda: win.start_btn.isEnabled(), timeout=15.0)
+    # ④：完成时没有模态框；改为气泡（带产物路径提示行）
+    assert [d for d in dialogs[0] if d[0] in ("info", "crit")] == []
+    assert any("纪要" in title for title, _msg in tray.messages), tray.messages
+
+
+def test_background_after_stop_off_keeps_window_and_dialog(
+        win, qapp, dialogs, monkeypatch, tmp_path):
+    """BACKGROUND_AFTER_STOP=false：老行为——窗口留在桌面上，完成时弹对话框。"""
+    exports, export_threads = [], []
+    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
+    monkeypatch.setattr(appmod.MainWindow, "_fast_identify", lambda self, rec: None)
+    win.settings = dataclasses.replace(win.settings, background_after_stop=False)
+
+    recorder = _DiarizableRecorder(_write_wav(tmp_path))
+    _prepare_recording(win, recorder)
+    win.show()
+
+    win._stop()
+
+    assert _pump_until(qapp, lambda: [d for d in dialogs[0] if d[0] == "info"],
+                       timeout=15.0)
+    assert dialogs[0][-1][:2] == ("info", "完成")
+
+
+def test_stop_without_tray_does_not_hide_main_window(
+        win, qapp, dialogs, monkeypatch, tmp_path):
+    """没有系统托盘（远程会话 / shell 重启）：只关字幕窗，主窗口必须留着能点。"""
+    exports, export_threads = [], []
+    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
+    monkeypatch.setattr(appmod.MainWindow, "_fast_identify", lambda self, rec: None)
+    win.settings = _background_settings(win)
+    win.show()
+    win.tray.hide()                        # 托盘不可用
+
+    recorder = _DiarizableRecorder(_write_wav(tmp_path))
+    _prepare_recording(win, recorder)
+    win.subtitle.show()
+
+    win._stop()
+
+    assert not win.subtitle.isVisible()    # 字幕窗照样关（结束就没有新字幕）
+    assert win.isVisible()                 # 主窗口留着，用户还能操作
