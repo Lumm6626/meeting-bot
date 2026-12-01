@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import re
 import sys
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QFrame, QHBoxLayou
                              QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
+from .audio_clip import ClipPlayer
 from .capture import AudioCapture, CaptureError
 from .config import (PROJECT_ROOT, ConfigError, Settings, load_settings,
                      secrets_source)
@@ -223,6 +225,8 @@ FAST_DIARIZE_TIMEOUT = 900.0          # 兜底超时（89 分钟的会实测 2.6
 FAST_DIARIZE_STATUS = "正在快速识别发言人（约 1~3 分钟，纪要会直接带名字）…"
 FAST_DIARIZE_DONE = "发言人已识别：{speakers} 人（认出熟人 {named} 位）"
 # 结束后转入后台时发的托盘气泡（窗口已收起，这是用户唯一看得见的进度提示）
+# 认人只能到「相似度够高」为止；剩下的人必须人耳听一句才能确定（面板里有 ▶ 试听）
+PENDING_SPEAKERS_HINT = "还有 {count} 位发言人没确认：点「复核发言人」听一段录音就能认人"
 BACKGROUND_HINT = ("正在后台整理逐字稿和会议纪要（快速认人约 1~3 分钟），"
                    "完成后会再提示你。点托盘图标可打开窗口。")
 # 声纹计算的硬上限：模型要下载 / 网络卡住 / CPU 太慢时，绝不能拖着不导出产物。
@@ -591,6 +595,9 @@ class MainWindow(QMainWindow):
         self.bridge.cloud_status.connect(self._on_cloud_status)
         # 声纹库（本地 声纹库.json）：会后认「熟人」，改名即学习。IO 异常由库自己吞掉。
         self._voiceprints = VoiceprintLibrary()
+        # 试听（标记面板里「▶ 听一段」）：一个播放器复用，临时切片放系统临时目录
+        self._clip_player = ClipPlayer()
+        self._clip_dir = Path(tempfile.gettempdir()) / "meeting-bot-audition"
         self._reset_voiceprints()
         # 关窗触发收尾时置 True：导出完成后由 _on_finished 直接退出应用
         # （只有 CLOSE_TO_TRAY=false 的旧语义会走到这里）
@@ -670,8 +677,10 @@ class MainWindow(QMainWindow):
         self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_btn.setEnabled(False)
         # 「标注说话人」独立动作：会后（或重启后对上一场）随时可重跑，可指定人数
-        self.label_btn = QPushButton("标注发言人")
-        self.label_btn.setToolTip("打开逐字稿，逐句/批量指定谁在说话（不需要先跑自动聚类）")
+        self.label_btn = QPushButton("复核发言人")
+        self.label_btn.setToolTip(
+            "打开发言人面板：每位参会者一张卡，可以「▶ 听一段」本场录音确认是谁，"
+            "填一次名字全场所他说的话一起改，同时这个声音学进声纹库（下次自动认人）")
         self.label_btn.setProperty("role", "secondary")
         self.label_btn.setFixedHeight(44)
         self.label_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -799,7 +808,7 @@ class MainWindow(QMainWindow):
         self.tray_stop_action.triggered.connect(self._tray_stop)
         # 「标注说话人」由后续任务实现：实现好 _label_speakers_last_session 即自动接线，
         # 还没实现就置灰（点一个什么都不做的菜单项比置灰更糟）
-        self.tray_label_action = self.tray_menu.addAction("标注说话人")
+        self.tray_label_action = self.tray_menu.addAction("复核发言人（听声音）")
         label_handler = getattr(self, "_label_speakers_last_session", None)
         if callable(label_handler):
             self.tray_label_action.triggered.connect(label_handler)
@@ -923,6 +932,10 @@ class MainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         """退出应用：先收托盘 / 浮窗，避免残留图标与隐藏窗口把进程留住。"""
+        try:
+            self._clip_player.stop()      # 试听还在放：先停，别让音频设备拖着进程
+        except Exception:
+            pass
         self._hide_tray()
         self.subtitle.hide()
         app = QApplication.instance()
@@ -2154,8 +2167,14 @@ class MainWindow(QMainWindow):
         self._seed_vectors(store)
         self._refresh_suggestions(store)
 
+        # 未命名的排前面：那是「系统没认出、最需要你听一句」的人；已命名的排后面
+        # （也能听，顺手核对有没有标错）；同组内按说话多少降序 —— 话多的人标错代价最大
+        def _order(sp):
+            segs = [x for x in store.segments() if x.speaker == sp.label]
+            return (1 if (sp.name or "").strip() else 0, -len(segs))
+
         data: list[dict] = []
-        for sp in labels:
+        for sp in sorted(labels, key=_order):
             segs = [s for s in store.segments() if s.speaker == sp.label]
             samples = []
             for seg in segs[:3]:
@@ -2173,11 +2192,47 @@ class MainWindow(QMainWindow):
                 "score": self._suggestion_scores.get(sp.label, 0.0),
                 "count": len(segs),
                 "span": f"{_fmt_hms(first)} → {_fmt_hms(last)}",
+                # 试听用：这个人说过的所有语句区间（面板自己挑最长的一段）
+                "clips": [(seg.start, seg.end) for seg in segs],
             })
         dlg = SpeakerLabelDialog(data, parent=self,
-                                 known_names=self._voiceprints.people())
+                                 known_names=self._voiceprints.people(),
+                                 clip_source=self._session_audio_path() or None,
+                                 clip_dir=str(self._clip_dir),
+                                 player=self._clip_player)
         if dlg.exec():
             self._apply_label_names(dlg.names)
+
+    @staticmethod
+    def _unnamed_speakers(store) -> int:
+        """还有几位说话人没名字（这几位是声纹没敢认、需要人耳确认的）。"""
+        if store is None:
+            return 0
+        try:
+            return sum(1 for sp in store.speakers() if not (sp.name or "").strip())
+        except Exception:
+            return 0
+
+    def _session_audio_path(self) -> str:
+        """本场会议录音（wav）：试听要能听到"这个声音到底是谁"。
+
+        两种来源：① 刚录完 —— recorder 落盘的文件还在；② 打开历史会议 —— 会议日志
+        旁边的同名 wav（``rec_xxx.jsonl`` ↔ ``rec_xxx.wav``）。都没有就返回空串，
+        标注面板会自动隐藏试听按钮（SAVE_AUDIO=false 的场次本来就没有音频）。
+        """
+        session = getattr(self, "_last_session", None) or {}
+        recorder = session.get("recorder")
+        audio = getattr(recorder, "audio_path", None) if recorder is not None else None
+        if audio and Path(str(audio)).is_file():
+            return str(audio)
+        store = session.get("store")
+        journal = getattr(store, "journal", None) if store is not None else None
+        journal_path = getattr(journal, "path", None) if journal is not None else None
+        if journal_path:
+            wav = Path(str(journal_path)).with_suffix(".wav")
+            if wav.is_file():
+                return str(wav)
+        return ""
 
     def _seed_vectors(self, store) -> None:
         """本场内存向量优先；缺失的从会议日志的 voice 记录里补（历史会议也能学习）。"""
@@ -2348,6 +2403,14 @@ class MainWindow(QMainWindow):
         audio_guess = getattr(session.get("recorder"), "audio_path", None) if session else None
         if audio_guess and Path(audio_guess).is_file():
             self.label_btn.setEnabled(True)
+        # 没认出来的人：主动告诉用户「去听一句就能确认」，否则那些 发言人A/B 永远
+        # 躺在纪要里（认人是有上限的，最后一步得靠人耳）。
+        pending = self._unnamed_speakers(session.get("store") if session else None)
+        if pending and not self._quitting:
+            hint = PENDING_SPEAKERS_HINT.format(count=pending)
+            self.status.setText(hint)
+            if self._hidden_to_tray:
+                self._tray_notify("还有发言人没确认", hint)
         if self._quit_after_stop:
             # 关窗时选了「结束并保存后退出」（CLOSE_TO_TRAY=false）：导出完成即彻底退出
             self._quit_after_stop = False

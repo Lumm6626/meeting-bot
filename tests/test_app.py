@@ -153,12 +153,15 @@ def _fake_label_dialog(monkeypatch):
     class FakeDialog:
         instances: list[dict] = []
 
-        def __init__(self, speakers, parent=None, known_names=()):
+        def __init__(self, speakers, parent=None, known_names=(),
+                     clip_source=None, clip_dir=None, player=None):
             self.speakers = speakers
             self.known = list(known_names)
+            self.clip_source = clip_source     # 本场录音（试听用，可空）
             self.names = {}
             FakeDialog.instances.append({"speakers": speakers,
-                                        "known": list(known_names)})
+                                        "known": list(known_names),
+                                        "clip_source": clip_source})
 
         def exec(self):
             return 0        # Rejected：默认不命名，具体用例可 monkeypatch 该行为
@@ -724,9 +727,9 @@ def test_app_icon_and_tray_wiring(win):
     assert isinstance(win.tray, FakeTray)
     assert win.tray.tooltip == "会议翻译助手"
     assert [a.text() for a in win.tray_menu.actions()] == [
-        "打开主窗口", "结束并生成纪要", "标注说话人", "退出"]
+        "打开主窗口", "结束并生成纪要", "复核发言人（听声音）", "退出"]
     assert [a.text() for a in win.tray.menu.actions()] == [
-        "打开主窗口", "结束并生成纪要", "标注说话人", "退出"]
+        "打开主窗口", "结束并生成纪要", "复核发言人（听声音）", "退出"]
 
 
 def test_tray_label_action_is_greyed_until_implemented(win):
@@ -2500,3 +2503,82 @@ def test_stop_without_tray_does_not_hide_main_window(
 
     assert not win.subtitle.isVisible()    # 字幕窗照样关（结束就没有新字幕）
     assert win.isVisible()                 # 主窗口留着，用户还能操作
+
+
+# ---------------------------------------------------------------------------
+# a4. 复核入口：面板带本场录音（能试听）+ 完成后提示「还有谁没确认」
+# ---------------------------------------------------------------------------
+
+def test_label_dialog_gets_audio_for_audition(win, monkeypatch, tmp_path):
+    """复核面板要能「▶ 听一段」：打开时得把本场 wav 路径传进去。"""
+    wav = _write_wav(tmp_path)
+    store = TranscriptStore()
+    seg = store.add(1.0, 3.0, "hello", lang="en")
+    store.update(seg.seq, speaker="SPEAKER_00")
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": _DiarizableRecorder(wav), "translator": None}
+
+    win._open_label_dialog()
+
+    dialog = appmod.SpeakerLabelDialog.instances[-1]
+    assert dialog["clip_source"] == str(wav)
+    sp = dialog["speakers"][0]
+    assert sp["clips"] == [(1.0, 3.0)]        # 试听切片要靠语句区间
+
+
+def test_label_dialog_without_audio_still_opens(win, monkeypatch, tmp_path):
+    """关掉 SAVE_AUDIO 的场次没有 wav：面板照常开，只是不显示试听按钮。"""
+    store = TranscriptStore()
+    seg = store.add(1.0, 3.0, "hello", lang="en")
+    store.update(seg.seq, speaker="SPEAKER_00")
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+
+    win._open_label_dialog()
+
+    assert appmod.SpeakerLabelDialog.instances[-1]["clip_source"] is None
+
+
+def test_label_dialog_lists_unnamed_speakers_first(win, tmp_path):
+    """未命名的排前面：这些人最需要人耳听一句确认。"""
+    store = TranscriptStore()
+    for i, (label, name, count) in enumerate(
+            [("SPEAKER_00", "张总", 1), ("SPEAKER_01", "", 5), ("SPEAKER_02", "", 2)]):
+        for k in range(count):
+            seg = store.add(i * 10.0 + k, i * 10.0 + k + 1, "x", lang="en")
+            store.update(seg.seq, speaker=label)
+        if name:
+            store.set_speaker_name(label, name)
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+
+    win._open_label_dialog()
+
+    order = [sp["label"] for sp in appmod.SpeakerLabelDialog.instances[-1]["speakers"]]
+    assert order == ["SPEAKER_01", "SPEAKER_02", "SPEAKER_00"]   # 话多的未命名优先
+
+
+def test_finished_hints_pending_speakers_only_in_tray(win, qapp, dialogs, monkeypatch, tmp_path):
+    """收尾完成时还有没认出来的人 → 状态栏 + 托盘气泡提醒「点复核发言人听声音」。
+
+    后台模式（窗口已收起）不能弹模态框，所以只用气泡；窗口可见时也只改状态栏。
+    """
+    exports, export_threads = [], []
+    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
+    monkeypatch.setattr(appmod.MainWindow, "_fast_identify", lambda self, rec: None)
+    win.settings = _background_settings(win)
+    tray = win.tray
+    store = TranscriptStore()
+    seg = store.add(0.0, 2.0, "hi", lang="en")
+    store.update(seg.seq, speaker="SPEAKER_00")      # 有标签但没名字
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": _DiarizableRecorder(_write_wav(tmp_path)),
+                         "translator": None}
+    win._enter_background()          # 模拟「结束后转后台」：窗口已收进托盘
+    tray.messages.clear()
+
+    win._on_finished(True, "完成\n逐字稿：x")
+
+    assert "还有 1 位发言人没确认" in win.status.text()
+    assert any("没确认" in msg for _t, msg in tray.messages), tray.messages
+    assert [d for d in dialogs[0] if d[0] in ("info", "crit")] == []
