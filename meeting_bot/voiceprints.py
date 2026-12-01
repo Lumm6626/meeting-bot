@@ -32,6 +32,10 @@ MAX_VECTORS = 20
 DEFAULT_THRESHOLD = 0.75
 # 落盘时保留的小数位：1e-6 对余弦相似度的影响远小于阈值粒度，文件却能小一半
 VECTOR_DECIMALS = 6
+# 判「同一个样本」的相似度门槛：两条向量几乎完全一致（同一次计算的产物被重复登记）
+# 就不再入库。0.999 远高于「同一人不同片段/不同设备」的正常差异（实测同人跨会议
+# 0.73~0.82），所以不会把真正有价值的漂移样本当重复丢掉。
+DEDUPE_SIMILARITY = 0.999
 
 # 声纹模型与「每段 / 每人」的取音上限（见 compute_speaker_embeddings）
 EMBED_MODEL = "pyannote/wespeaker-voxceleb-resnet34-LM"
@@ -140,6 +144,11 @@ class VoiceprintLibrary:
             entry = self._people.setdefault(
                 key, {"vectors": [], "updated": "", "meetings": 0})
             vectors = entry["vectors"]
+            # 同一条向量被重复登记（快速认人 / 改名 / 重跑导出都可能碰同一个 label）
+            # 只会虚增样本数与场次，不会带来任何新信息（余弦 0.999+ 就是同一段音频的
+            # 同一份 embedding）——直接忽略，不写盘也不涨 meetings。
+            if any(cosine(clean, old) >= DEDUPE_SIMILARITY for old in vectors):
+                return False
             vectors.append(clean)
             if len(vectors) > MAX_VECTORS:
                 del vectors[: len(vectors) - MAX_VECTORS]
@@ -227,7 +236,28 @@ class VoiceprintLibrary:
                                            int(entry.get("meetings") or 0))
         return True
 
-    # ------------------------------------------------------------ 落盘
+    def dedupe(self, tol: float = DEDUPE_SIMILARITY) -> dict[str, int]:
+        """清掉库里近似重复的样本（历史遗留），返回 ``{姓名: 删掉几条}``。
+
+        同一场会议的同一段音频可能被登记多次（早期版本没有去重），导致「有多少场
+        样本」虚高、匹配变慢。这里按时间顺序保留最早的一条，仅删改内存，调用方
+        决定要不要 ``save()``——脚本里是先备份再落盘。
+        """
+        removed: dict[str, int] = {}
+        with self._lock:
+            for name, entry in self._people.items():
+                kept: list[list[float]] = []
+                for vec in entry["vectors"]:
+                    if any(cosine(vec, old) >= tol for old in kept):
+                        removed[name] = removed.get(name, 0) + 1
+                        continue
+                    kept.append(vec)
+                if not removed.get(name):
+                    continue
+                entry["vectors"] = kept
+                # 重复登记同时把「见过几场」吹大了：收敛到样本数（只降不升，不猜原值）
+                entry["meetings"] = min(int(entry.get("meetings") or 0), len(kept))
+        return removed
     def save(self) -> bool:
         """写 JSON（UTF-8、缩进 1、先写临时文件再原子替换）；失败记 last_error 返回 False。"""
         with self._lock:

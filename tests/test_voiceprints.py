@@ -69,16 +69,66 @@ def test_add_rejects_useless_input(tmp_path):
     assert lib.people() == []
 
 
+def _dir(i: int) -> list[float]:
+    """第 i 个「不同方向」的二维向量：样本之间不能是同一方向（否则会被当成重复样本）。"""
+    return [math.cos(i * 0.25), math.sin(i * 0.25)]
+
+
 def test_add_keeps_at_most_max_vectors_dropping_oldest(tmp_path):
     lib = _lib(tmp_path)
-    for i in range(MAX_VECTORS + 5):                 # 25 条
-        lib.add("张总", [float(i + 1), 0.0])
+    for i in range(MAX_VECTORS + 5):                 # 25 条，方向各不同
+        assert lib.add("张总", _dir(i)) is True
     vectors = lib.vectors_of("张总")
     assert len(vectors) == MAX_VECTORS
     # 最旧的 5 条被丢掉：首条应是第 6 次写入的方向，末尾是最新一条
-    assert cosine(vectors[0], [6.0, 0.0]) == pytest.approx(1.0)
-    assert cosine(vectors[-1], [float(MAX_VECTORS + 5), 0.0]) == pytest.approx(1.0)
+    assert cosine(vectors[0], _dir(5)) == pytest.approx(1.0)
+    assert cosine(vectors[-1], _dir(MAX_VECTORS + 4)) == pytest.approx(1.0)
     assert lib.meetings_of("张总") == MAX_VECTORS + 5   # 场次照常累计（只截样本）
+
+
+def test_add_ignores_duplicate_sample(tmp_path):
+    """同一条向量重复登记（快速认人 / 改名 / 重跑导出碰到同一个 label）不入库。
+
+    否则「见过几场」虚高、样本额度被同一条向量占满，还会让人误以为样本很厚。
+    """
+    lib = _lib(tmp_path)
+    vec = [0.1, 0.7, 0.3]
+    assert lib.add("张总", vec) is True
+    assert lib.add("张总", vec) is False             # 一字不差
+    assert lib.add("张总", [x * 1.0000001 for x in vec]) is False   # 浮点毛刺
+    assert lib.add("张总", [0.3, 0.7, 0.1]) is True    # 真的不同方向 → 照收
+    assert len(lib.vectors_of("张总")) == 2
+    assert lib.meetings_of("张总") == 2               # 重复样本不涨场次
+
+
+def test_dedupe_cleans_legacy_duplicates(tmp_path):
+    """库里历史遗留的重复样本：dedupe 每条只留最早一条，返回删了几条。"""
+    lib = _lib(tmp_path)
+    a, b = [0.1, 0.7, 0.3], [0.8, 0.2, 0.5]
+    for _ in range(3):                # 早期版本没有去重，同一向量被登记 3 次
+        lib._people.setdefault("张总", {"vectors": [], "updated": "", "meetings": 0}
+                               )["vectors"].append(list(a))
+    lib._people["张总"]["vectors"].append(list(b))
+    assert len(lib.vectors_of("张总")) == 4
+
+    removed = lib.dedupe()
+
+    assert removed == {"张总": 2}
+    vectors = lib.vectors_of("张总")
+    assert len(vectors) == 2
+    assert cosine(vectors[0], a) == pytest.approx(1.0)     # 保留最早的
+    assert cosine(vectors[1], b) == pytest.approx(1.0)
+
+
+def test_dedupe_keeps_similar_but_distinct_samples(tmp_path):
+    """同一人跨会议的正常差异（实测 0.73~0.82）绝不能被当重复删掉。"""
+    lib = _lib(tmp_path)
+    base = np.array([1.0, 0.0, 0.0])
+    other = np.array([0.8, 0.6, 0.0])          # 与 base 余弦 0.8
+    lib.add("张总", list(base))
+    lib.add("张总", list(other))
+    assert lib.dedupe() == {}
+    assert len(lib.vectors_of("张总")) == 2
 
 
 # ---------------------------------------------------------------------------
