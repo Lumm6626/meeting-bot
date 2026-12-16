@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -55,17 +56,13 @@ SYSTEM_POLISH = (
     "4) 不得增删事实、数字、人名、产品名；5) 中英夹杂的英文术语保留原文。"
 )
 
+# 精简版系统提示（2026-12 实测：旧版 176 token/次，一场 16 分钟的会光是重发它就要
+# 2.8 万 token ≈ 全部翻译 token 的 85% → 压到 ~70 token，效果等价）
 SYSTEM_TRANSLATE = (
-    "你是会议实时翻译引擎。把用户发言翻译成简体中文。"
-    "语境：医疗/商务会议口语。"
-    "要求：1) 只输出译文本身，不要任何解释或前缀；"
-    "2) 保留人名、产品名、数字；3) 口语化的表述译成自然流畅的中文；"
-    "4) 如果输入本身就是中文，原样输出；"
-    "5) 修正口语重复、语气词与识别错字（结合上下文推测本意）；"
-    "6) 医学术语与药品/器械名称译准确（不确定时保留原文）；"
-    "7) 数字、比例、金额、日期必须精确对应；"
-    "8) 地名/公司名/品牌名译成通行的中文名称（无通行译名保留原文）；"
-    "9) 结合上文参考统一术语、人名、称呼的译法；口音/识别导致的错字按上下文推测修正。"
+    "你是会议实时翻译：把发言（医疗/商务会议）译成简体中文，只输出译文，不要解释或前缀。"
+    "人名/产品名/数字/金额日期照原样，医学术语译准（不确定则保留原文），"
+    "地名公司名用通行中文名，口语译自然，中文输入原样输出；"
+    "可参考上文统一术语并纠正口音/识别错字。"
 )
 
 CONTEXT_HEADER = "【上文参考（用于统一术语/人名并修正识别错字）】"
@@ -159,6 +156,10 @@ MINUTES_PROMPTS = {
 class Translator:
     def __init__(self, settings: Settings):
         self._settings = settings
+        # token 用量统计（尽力而为：接口回报 usage 就累加，不回报就跳过；不参与任何逻辑）
+        self._usage = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
+        self._usage_lock = threading.Lock()
+        self._stream_usage_ok: bool | None = None    # 接口是否支持 stream_options
         self._client = openai.OpenAI(
             base_url=settings.opencode_base_url,
             api_key=settings.opencode_api_key,
@@ -172,8 +173,28 @@ class Translator:
         # 收尾补译与纪要仍用 translate_model / minutes_model，不受影响。
         self._live_model = (getattr(settings, "translate_model_fast", "") or "").strip()             or settings.translate_model
 
+    # ------------------------------------------------------------------ token 用量
+    def _record_usage(self, usage) -> None:
+        """累加接口回报的 token 用量（usage 缺失/结构异常一律忽略，不能反噬翻译）。"""
+        if usage is None:
+            return
+        prompt = _usage_int(usage, "prompt_tokens")
+        completion = _usage_int(usage, "completion_tokens")
+        with self._usage_lock:
+            self._usage["requests"] += 1
+            self._usage["prompt_tokens"] += prompt
+            self._usage["completion_tokens"] += completion
+
+    def usage_summary(self) -> dict:
+        """本会话累计的 token 用量（供日志/排查：调用方拿它看省了多少）。"""
+        with self._usage_lock:
+            out = dict(self._usage)
+        out["total_tokens"] = out["prompt_tokens"] + out["completion_tokens"]
+        return out
+
     def _chat(self, messages: list[dict], max_tokens: int = 512, model: str | None = None) -> str:
         extra = {"thinking": {"type": "disabled"}} if self._thinking_disabled_ok is not False else None
+        last_error: Exception | None = None
         for attempt in range(3):
             try:
                 kwargs = dict(model=model or self._settings.translate_model,
@@ -183,6 +204,7 @@ class Translator:
                 resp = self._client.chat.completions.create(**kwargs)
                 if extra is not None:
                     self._thinking_disabled_ok = True
+                self._record_usage(getattr(resp, "usage", None))
                 content = (resp.choices[0].message.content or "").strip()
                 if not content:
                     raise TranslationError("接口返回空内容")
@@ -190,11 +212,14 @@ class Translator:
             except TranslationError:
                 raise
             except openai.APIError as e:
-                if extra is not None:
-                    # 接口可能不支持 thinking 参数 → 降级为普通请求重试
+                # 只有「接口不认这个参数」类确定性错误才降级参数（且只限未知态：
+                # 已经成功过的不翻 False —— 一次 429/超时不能把 thinking 禁用锁死）
+                if (extra is not None and _is_param_error(e)
+                        and self._thinking_disabled_ok is not True):
                     extra = None
                     self._thinking_disabled_ok = False
                     continue
+                last_error = e
                 if attempt == 2:
                     raise TranslationError(f"翻译接口不可用：{e}") from e
                 time.sleep(2 ** attempt)
@@ -205,7 +230,7 @@ class Translator:
                 # resp.choices[0] 抛 TypeError("'NoneType' object is not subscriptable")，
                 # 漏掉它会穿透 stop()/worker 的 TranslationError 处理链。
                 raise TranslationError(f"接口响应结构异常：{e}") from e
-        raise TranslationError("翻译接口不可用")
+        raise TranslationError(f"翻译接口不可用：{last_error}")
 
     def translate(self, text: str, lang: str = "", context: str = "") -> str:
         """非流式翻译（stop() 收尾补译走这里）。
@@ -256,7 +281,9 @@ class Translator:
         ]
         extra = ({"thinking": {"type": "disabled"}}
                  if self._thinking_disabled_ok is not False else None)
+        use_usage = self._stream_usage_ok is not False      # 末尾 usage 块（统计用）
         stream = None
+        last_error: Exception | None = None
         for attempt in range(3):
             try:
                 kwargs = dict(model=self._live_model,
@@ -264,27 +291,43 @@ class Translator:
                               stream=True)
                 if extra is not None:
                     kwargs["extra_body"] = extra
+                if use_usage:
+                    kwargs["stream_options"] = {"include_usage": True}
                 stream = self._client.chat.completions.create(**kwargs)
                 if extra is not None:
                     self._thinking_disabled_ok = True
+                if use_usage:
+                    self._stream_usage_ok = True
                 break
             except openai.APIError as e:
-                if extra is not None:
-                    # 接口不认 thinking 参数（400 类）→ 降级为普通流式请求重试
-                    extra = None
-                    self._thinking_disabled_ok = False
-                    continue
+                # 只有「参数不被支持」类确定性错误才降级（thinking / stream_options）：
+                # 429/超时是瞬时故障 → 走退避重试；否则一次限速就把两个功能永久锁死
+                # （thinking 解禁 → 每句先流 144 块推理；usage 统计关掉 → 度量失效）。
+                if _is_param_error(e):
+                    if (extra is not None
+                            and self._thinking_disabled_ok is not True):
+                        extra = None
+                        self._thinking_disabled_ok = False
+                        continue
+                    if use_usage and self._stream_usage_ok is not True:
+                        use_usage = False
+                        self._stream_usage_ok = False
+                        continue
+                last_error = e
                 if attempt == 2:
                     raise TranslationError(f"翻译接口不可用：{e}") from e
                 time.sleep(2 ** attempt)
             except (IndexError, AttributeError, ValueError, TypeError) as e:
                 raise TranslationError(f"接口响应结构异常：{e}") from e
         if stream is None:
-            raise TranslationError("翻译接口不可用")
+            raise TranslationError(f"翻译接口不可用：{last_error}")
 
         parts: list[str] = []
         try:
             for chunk in stream:
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    self._record_usage(usage)       # 流末尾的 usage 块（choices 为空）
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:
                     continue          # 心跳/空块：跳过，不打断累积
@@ -328,6 +371,38 @@ class Translator:
         ]
         raw = self._chat(messages, max_tokens=8000, model=self._settings.minutes_model)
         return parse_minutes(raw)
+
+
+def _is_param_error(exc: BaseException) -> bool:
+    """是否「请求参数不被支持」类确定性错误 —— 只有这种才值得降级参数重试。
+
+    429 限速 / 超时 / 连接失败 / 5xx / 鉴权 都是瞬时或环境错误：把它们当参数问题
+    处理会（1）吃掉本该用于退避的重试槽，（2）把 thinking 禁用、usage 统计永久锁成关。
+    """
+    if isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError,
+                        openai.RateLimitError, openai.InternalServerError,
+                        openai.AuthenticationError, openai.PermissionDeniedError)):
+        return False
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        return True          # SDK 裸 APIError（无状态码）：沿用旧行为，按参数问题降级
+    try:
+        code = int(status)
+    except (TypeError, ValueError):
+        return False
+    return 400 <= code < 500 and code not in (408, 409, 429)
+
+
+def _usage_int(usage, name: str) -> int:
+    """从 usage 对象/字典里取一个 token 计数（缺失/非法 → 0）。"""
+    if isinstance(usage, dict):
+        value = usage.get(name, 0)
+    else:
+        value = getattr(usage, name, 0)
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def parse_minutes(raw: str) -> MinutesResult:

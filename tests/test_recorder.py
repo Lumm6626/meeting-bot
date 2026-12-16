@@ -639,7 +639,10 @@ def test_context_passed_to_translate(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     tr = FakeTranslatorRecordsContext()
-    r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASRFourLines(),
+    # 本用例要看「上文参考」的完整行为 → 显式配成 2 句（默认已降到 1 句省 token）
+    import dataclasses as _dc
+    r = Recorder(_dc.replace(_settings(), translate_context_segments=2),
+                 capture=FakeCapture(chunks=1), asr=FakeASRFourLines(),
                  translator=tr, diarizer=None)
     r.on_status(lambda m: None)
 
@@ -2043,7 +2046,7 @@ def test_groq_provider_lazy_init_uses_cloud_engine(monkeypatch):
     built: list[str] = []
 
     class _FakeCloudEngine:
-        def __init__(self, settings):
+        def __init__(self, settings, on_notice=None):
             built.append("cloud")
 
         def transcribe(self, audio, sample_rate=16000, should_stop=None):
@@ -2313,7 +2316,7 @@ def test_missing_groq_key_falls_back_to_local(monkeypatch):
     class _MissingKeyCloud:
         """云端引擎构造即失败（模拟 .env 没填 GROQ_API_KEY）。"""
 
-        def __init__(self, settings):
+        def __init__(self, settings, on_notice=None):
             raise ConfigError("缺少 GROQ_API_KEY")
 
     class _LocalOK:
@@ -2493,7 +2496,7 @@ def test_groq_transcribe_receives_should_stop(monkeypatch):
     seen: list[bool | None] = []
 
     class _Engine:
-        def __init__(self, settings):
+        def __init__(self, settings, on_notice=None):
             pass
 
         def transcribe(self, audio, sample_rate=16000, should_stop=None):
@@ -2785,6 +2788,9 @@ def test_fallback_allowed_after_stop_when_model_cached(monkeypatch):
     class _BoomCloud:
         """云端引擎：构造成功，识别时 403（地区封禁）。"""
 
+        def __init__(self, settings=None, on_notice=None):
+            pass
+
         def transcribe(self, audio, should_stop=None):
             from meeting_bot.asr import CloudASRError
             raise CloudASRError("云端识别请求被拒绝（HTTP 403）")
@@ -2826,8 +2832,9 @@ def test_recent_context_respects_configured_limit(monkeypatch):
         def translate(self, text, lang="", context=""):
             return "译文"
 
-    r = Recorder(_settings(), translator=_Trans(), capture=FakeCapture(chunks=0))
-    # Settings 默认 translate_context_segments=2（frozen dataclass，不改实例）
+    import dataclasses as _dc
+    r = Recorder(_dc.replace(_settings(), translate_context_segments=2),
+                 translator=_Trans(), capture=FakeCapture(chunks=0))
     for i in range(5):
         seg = r.store.add(float(i), float(i) + 1, f"line {i}", lang="en")
         r.store.update(seg.seq, translation=f"译{i}")
@@ -2859,7 +2866,10 @@ def test_zh_segment_polished_and_updated_in_place(monkeypatch):
                         lambda *a, **k: FakeVAD())
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     updates = []
-    r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=_ASRZh(),
+    import dataclasses as _dc
+    # 中文润色默认关（每句一次额外 LLM 请求 = token 翻倍）；本用例验证开启时的行为
+    r = Recorder(_dc.replace(_settings(), polish_zh=True),
+                 capture=FakeCapture(chunks=1), asr=_ASRZh(),
                  translator=tr, diarizer=None)
     r.on_update(updates.append)
     r.on_status(lambda m: None)
@@ -2874,3 +2884,333 @@ def test_zh_segment_polished_and_updated_in_place(monkeypatch):
     assert seg.text == "要走流程,这个不能跳过"          # 原文保留
     assert seg.translation == "要走流程，这个不能跳过。"  # 润色版进译文
     assert len(updates) >= 2                            # 原文一次 + 润色一次
+
+
+# ---------------------------------------------------------------------------
+# 本地识别改走子进程（asr_worker）后的两条契约
+# ---------------------------------------------------------------------------
+def test_cloud_engine_receives_notice_callback(monkeypatch):
+    """云端引擎拿得到 on_notice：配额余量不足时它才能把提示投到状态栏。"""
+    seen: dict = {}
+
+    class _Cloud:
+        def __init__(self, settings, on_notice=None):
+            seen["on_notice"] = on_notice
+
+        def transcribe(self, audio, sample_rate=16000, should_stop=None):
+            return []
+
+    monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _Cloud)
+    r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0),
+                 translator=None, diarizer=None)
+    statuses: list[str] = []
+    r.on_status(statuses.append)
+    r._make_asr_engine()
+    assert callable(seen["on_notice"])
+    seen["on_notice"]("额度只剩 3 次")
+    assert statuses == ["额度只剩 3 次"], "回调必须直达状态栏（也顺带进日志）"
+
+
+def test_stop_closes_local_asr_engine(monkeypatch):
+    """stop() 收掉本地识别子进程：整场结束不该留一个抱着模型的孤儿进程。"""
+    closed: list[bool] = []
+
+    class _LocalEngine:
+        def __init__(self, settings):
+            pass
+
+        def transcribe(self, audio, sample_rate=16000):
+            return [Segment(0.0, 1.0, "ok", lang="en")]
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _LocalEngine)
+    r = Recorder(_settings(), capture=FakeCapture(chunks=0),
+                 translator=None, diarizer=None)
+    r.on_status(lambda m: None)
+    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
+    assert r._asr is not None and closed == []      # 录制中不收（下一批还要复用）
+    r.stop()
+    assert closed == [True], "stop() 必须关闭本地识别子进程"
+    r.stop()                                        # 幂等：重复 stop 不再炸
+    assert closed == [True]
+
+
+# ---------------------------------------------------------------------------
+# 多 provider 回退链（deepgram → groq → sensevoice → local）
+# ---------------------------------------------------------------------------
+def _provider_settings(**over):
+    """云端/本地多 provider 设置（关键字构造，新增字段带默认值）。"""
+    base = dict(opencode_base_url="https://x", opencode_api_key="sk-test",
+                translate_model="m1", minutes_model="m2", whisper_model="medium",
+                hf_token="", output_dir=None, root=None,
+                groq_api_key="gsk_test", asr_provider="deepgram")
+    base.update(over)
+    return Settings(**base)
+
+
+def test_default_fallback_chain_for_deepgram_primary():
+    """deepgram 主力的默认回退链：另一家云 → 本地 SenseVoice → 本地 whisper。"""
+    r = Recorder(_provider_settings(), capture=FakeCapture(chunks=0),
+                 translator=None, diarizer=None)
+    assert r._fallback_candidates() == ["groq", "sensevoice", "local"]
+
+
+def test_fallback_chain_follows_asr_fallback_config():
+    """ASR_FALLBACK 可显式指定回退顺序（这里只要 sensevoice）。"""
+    r = Recorder(_provider_settings(asr_provider="groq", asr_fallback="sensevoice"),
+                 capture=FakeCapture(chunks=0), translator=None, diarizer=None)
+    assert r._fallback_candidates() == ["sensevoice"]
+    # 历史默认（groq 且没配 ASR_FALLBACK）仍是 local，行为不变
+    r2 = Recorder(_provider_settings(asr_provider="groq"),
+                  capture=FakeCapture(chunks=0), translator=None, diarizer=None)
+    assert r2._fallback_candidates() == ["local"]
+
+
+def test_deepgram_failure_falls_through_groq_to_sensevoice(monkeypatch):
+    """deepgram 失败 → groq 构造失败（无 key）→ 落到本地 SenseVoice，同一批音频重试出字。"""
+    from meeting_bot.asr import CloudASRError as _CloudErr
+
+    class _FailCloud:
+        def transcribe(self, audio, sample_rate=16000, should_stop=None):
+            raise _CloudErr("deepgram 挂了（模拟）")
+
+    class _NoGroq:
+        def __init__(self, settings, on_notice=None):
+            from meeting_bot.config import ConfigError
+            raise ConfigError("缺少 GROQ_API_KEY")
+
+    built: list[str] = []
+
+    class _FakeSenseVoice:
+        def __init__(self, settings):
+            built.append("sensevoice")
+
+        def transcribe(self, audio, sample_rate=16000):
+            return [Segment(0.0, 1.0, "本地秒级字幕", lang="zh")]
+
+    monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _NoGroq)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _FakeSenseVoice)
+    r = Recorder(_provider_settings(), capture=FakeCapture(chunks=0),
+                 asr=_FailCloud(), translator=None, diarizer=None)
+    statuses: list[str] = []
+    r.on_status(statuses.append)
+
+    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
+
+    assert built == ["sensevoice"], "groq 起不来就该继续试 sensevoice"
+    assert r._asr_provider == "sensevoice"
+    assert r._asr_fallback_used is True
+    assert [s.text for s in r.store.segments()] == ["本地秒级字幕"]
+    assert sum("已自动切换本地识别" in m for m in statuses) == 1, statuses
+
+
+def test_sensevoice_provider_is_streaming_like_groq(monkeypatch):
+    """sensevoice/deepgram 与 groq 一样「有积压就出批」（不攒 30 秒）→ 秒级字幕。"""
+    monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
+    for provider in ("groq", "deepgram", "sensevoice"):
+        r = Recorder(_provider_settings(asr_provider=provider),
+                     capture=FakeCapture(chunks=0), asr=FakeASR(),
+                     translator=None, diarizer=None)
+        r._asr_provider = provider
+        r._asr_batch = [(0, np.zeros(1600, dtype=np.float32))]
+        r._asr_batch_first_at = time.monotonic()      # 刚开始攒，没过 max-wait
+        assert r._asr_batch_ready(force=False) is True, provider
+    r_local = Recorder(_provider_settings(asr_provider="local"),
+                       capture=FakeCapture(chunks=0), asr=FakeASR(),
+                       translator=None, diarizer=None)
+    r_local._asr_provider = "local"
+    r_local._asr_batch = [(0, np.zeros(1600, dtype=np.float32))]
+    r_local._asr_batch_first_at = time.monotonic()
+    assert r_local._asr_batch_ready(force=False) is False, "本地 whisper 仍是攒批（10 秒固定开销）"
+
+
+def test_transcriber_creation_dispatches_by_provider(monkeypatch):
+    """_make_asr_engine 按 provider 构造对应引擎（deepgram/sensevoice/groq/local）。"""
+    picked: list[str] = []
+
+    def _fake(name):
+        class _E:
+            def __init__(self, settings, **kw):
+                picked.append(name)
+        return _E
+
+    monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _fake("groq"))
+    monkeypatch.setattr("meeting_bot.recorder.DeepgramASREngine", _fake("deepgram"))
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _fake("sensevoice"))
+    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _fake("local"))
+    for provider in ("deepgram", "groq", "sensevoice", "local"):
+        r = Recorder(_provider_settings(asr_provider=provider),
+                     capture=FakeCapture(chunks=0), translator=None, diarizer=None)
+        r._make_asr_engine()
+    assert picked == ["deepgram", "groq", "sensevoice", "local"]
+
+
+def test_fallback_continues_chain_when_backup_cloud_also_fails(monkeypatch):
+    """备选云端也挂 → 下一批继续沿链降级（deepgram 挂 → groq 也不行 → sensevoice）。
+
+    回归点（实测踩到）：第一次降级后 _asr_fallback_used=True，若拿它当总闸 →
+    卡在「备选云端 groq 一直 404」上永远到不了本地 SenseVoice，整场没字幕。
+    """
+    from meeting_bot.asr import CloudASRError as _CloudErr
+
+    class _FailDeepgram:
+        def transcribe(self, audio, sample_rate=16000, should_stop=None):
+            raise _CloudErr("deepgram 挂了")
+
+    class _FailGroq:
+        def __init__(self, settings, on_notice=None):
+            pass
+
+        def transcribe(self, audio, sample_rate=16000, should_stop=None):
+            raise _CloudErr("groq 404 模型不存在")
+
+    class _FakeSenseVoice:
+        def __init__(self, settings):
+            pass
+
+        def transcribe(self, audio, sample_rate=16000):
+            return [Segment(0.0, 1.0, "终于本地出字", lang="zh")]
+
+    monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _FailGroq)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _FakeSenseVoice)
+    r = Recorder(_provider_settings(), capture=FakeCapture(chunks=0),
+                 asr=_FailDeepgram(), translator=None, diarizer=None)
+    statuses: list[str] = []
+    r.on_status(statuses.append)
+
+    # 第 1 批：deepgram 挂 → 切到 groq（构造成功）→ 同批重试 groq 也挂 → 该批丢弃
+    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
+    assert r._asr_provider == "groq"
+    assert r.store.segments() == []
+    assert sum("备用云端识别" in m for m in statuses) == 1, statuses
+
+    # 第 2 批：groq 又挂 → 继续沿链落到 sensevoice → 出字幕
+    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
+    assert r._asr_provider == "sensevoice"
+    assert [s.text for s in r.store.segments()] == ["终于本地出字"]
+    assert sum("已自动切换本地识别" in m for m in statuses) == 1, statuses
+
+
+def test_sensevoice_runtime_failure_falls_through_to_local(monkeypatch):
+    """sensevoice 模型文件在但运行期挂（sherpa_onnx 缺失/onnx 损坏）→ 继续沿链落到 local。"""
+    from meeting_bot.asr import ASREngineError as _EngineErr
+
+    class _FailSenseVoice:
+        def transcribe(self, audio, sample_rate=16000):
+            raise _EngineErr("sherpa-onnx 没装")
+
+    class _LocalWhisper:
+        def __init__(self, settings):
+            pass
+
+        def transcribe(self, audio, sample_rate=16000):
+            return [Segment(0.0, 1.0, "whisper 兜底", lang="en")]
+
+    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _LocalWhisper)
+    r = Recorder(_provider_settings(asr_provider="sensevoice"),
+                 capture=FakeCapture(chunks=0), asr=_FailSenseVoice(),
+                 translator=None, diarizer=None)
+    r.on_status(lambda m: None)
+
+    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
+
+    assert r._asr_provider == "local", "sensevoice 运行期挂要能落到 local（否则永远卡在它上）"
+    assert [s.text for s in r.store.segments()] == ["whisper 兜底"]
+
+
+def test_fallback_closes_old_engine_when_switching(monkeypatch):
+    """降级换引擎时把旧引擎收掉（子进程/连接池不能等 GC 才释放）。"""
+    from meeting_bot.asr import CloudASRError as _CloudErr
+
+    closed: list[str] = []
+
+    class _OldCloud:
+        def transcribe(self, audio, sample_rate=16000, should_stop=None):
+            raise _CloudErr("云端挂了")
+
+        def close(self):
+            closed.append("old")
+
+    class _NewLocal:
+        def __init__(self, settings):
+            pass
+
+        def transcribe(self, audio, sample_rate=16000):
+            return [Segment(0.0, 1.0, "ok", lang="en")]
+
+    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _NewLocal)
+    r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0),
+                 asr=_OldCloud(), translator=None, diarizer=None)
+    r.on_status(lambda m: None)
+    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
+    assert closed == ["old"]
+
+
+def test_streaming_engine_failure_warns_once_after_chain_exhausted(monkeypatch):
+    """回退链耗尽后的持续失败只在状态栏报一次（sensevoice 逐句即发，不能每句刷屏）。"""
+    from meeting_bot.asr import ASREngineError as _EngineErr
+    from meeting_bot.asr import CloudASRError as _CloudErr
+
+    class _FailCloud:
+        def transcribe(self, audio, sample_rate=16000, should_stop=None):
+            raise _CloudErr("云端挂了")
+
+    class _BrokenSenseVoice:
+        def __init__(self, settings):
+            pass
+
+        def transcribe(self, audio, sample_rate=16000):
+            raise _EngineErr("onnx 坏了")
+
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _BrokenSenseVoice)
+    r = Recorder(_provider_settings(asr_provider="groq", asr_fallback="sensevoice"),
+                 capture=FakeCapture(chunks=0), asr=_FailCloud(),
+                 translator=None, diarizer=None)
+    statuses: list[str] = []
+    r.on_status(statuses.append)
+
+    for _ in range(3):
+        r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
+
+    assert r._asr_provider == "sensevoice"
+    assert sum("识别引擎不可用" in m for m in statuses) == 1, statuses
+    assert sum("识别失败" in m for m in statuses) == 1, "只有回退当批各告警一次"
+
+
+def test_groq_primary_falls_back_to_deepgram_then_sensevoice(monkeypatch):
+    """真实推荐配置：groq → deepgram → sensevoice（ASR_FALLBACK 可配）。"""
+    from meeting_bot.asr import CloudASRError as _CloudErr
+
+    class _FailGroq:
+        def transcribe(self, audio, sample_rate=16000, should_stop=None):
+            raise _CloudErr("Groq 429 额度用尽")
+
+    built: list[str] = []
+
+    class _OkDeepgram:
+        def __init__(self, settings, on_notice=None):
+            built.append("deepgram")
+
+        def transcribe(self, audio, sample_rate=16000, should_stop=None):
+            return [Segment(0.0, 1.0, "deepgram line", lang="")]
+
+        def close(self):
+            built.append("deepgram-closed")
+
+    monkeypatch.setattr("meeting_bot.recorder.DeepgramASREngine", _OkDeepgram)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine",
+                        lambda s: pytest.fail("deepgram 成功就不该再试 sensevoice"))
+    r = Recorder(_provider_settings(asr_provider="groq",
+                                    asr_fallback="deepgram,sensevoice"),
+                 capture=FakeCapture(chunks=0), asr=_FailGroq(),
+                 translator=None, diarizer=None)
+    statuses: list[str] = []
+    r.on_status(statuses.append)
+
+    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
+
+    assert r._asr_provider == "deepgram" and built[0] == "deepgram"
+    assert [s.text for s in r.store.segments()] == ["deepgram line"]
+    assert sum("备用云端识别" in m for m in statuses) == 1, statuses

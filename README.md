@@ -15,7 +15,7 @@
 
 - **自动双路采集**：同时捕获「系统播放的声音」+「麦克风」，线上会议/现场对话不用切换模式
 - **多语种自动检测**：英语、西班牙语等自动识别，统一翻译成中文；中文发言直接显示原文
-- **低延迟字幕**：云端识别（Groq whisper-large-v3-turbo）约 3~5 秒出字幕；本地识别模式 30~55 秒（零成本、不出本机）
+- **低延迟字幕**：云端识别（Deepgram Nova / Groq whisper）约 1~5 秒出字幕；本地 SenseVoice 秒级；传统本地 whisper 模式 30~55 秒（零成本、不出本机）
 - **Teams 转录式字幕面板**：按说话人回合分块、原文+译文段落化显示；窗口可拉伸，字号随窗口自动缩放（滚轮调节）
 - **两阶段显示**：识别完先出原文，翻译完成后原地替换为中文（流式逐字出现）
 - **带上下文的翻译**：自动参考前几句内容，统一术语/人名，修复口音导致的识别错字
@@ -42,7 +42,8 @@
 | Key | 是否必须 | 获取方式 |
 |---|---|---|
 | 翻译服务 API Key | ✅ 必须 | 任选一个 OpenAI 兼容服务：<br>· [DeepSeek 官方](https://platform.deepseek.com/)（推荐，便宜稳定）<br>· [OpenCode Go](https://opencode.ai/)（有 pi/opencode 账号可直接用）<br>· 通义/月之暗面/本地 Ollama 等自定义接口 |
-| Groq API Key | 可选（推荐） | [console.groq.com](https://console.groq.com) 免费注册 → API Keys → 创建（`gsk_` 开头）。用于云端快速识别；不填则退回本地识别（慢但免费） |
+| Deepgram API Key | 可选（推荐） | [console.deepgram.com](https://console.deepgram.com) 免费注册（无需绑卡，送 $200 一次性额度≈700+ 小时、按分钟计费不限请求数）→ API Keys → 创建。`.env` 里设 `ASR_PROVIDER=deepgram` 启用；不填则自动回退到其他引擎 |
+| Groq API Key | 可选 | [console.groq.com](https://console.groq.com) 免费注册 → API Keys → 创建（`gsk_` 开头）。作为备用云端引擎（实测免费层 100 次请求/天，逐句识别很快用完）或 `ASR_PROVIDER=groq` |
 | HuggingFace Token | 可选 | 仅"说话人区分"需要：注册 [huggingface.co](https://huggingface.co/settings/tokens) 创建 token，并在三个模型页点 Agree：[speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)、[segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0)、[wespeaker-voxceleb-resnet34-LM](https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM) |
 
 配置向导也可随时手动重跑：删除项目根目录的 `.env`，再执行 `install.bat`。
@@ -110,15 +111,17 @@
 
 1. 点主窗口 **「复核发言人」**（或托盘菜单「复核发言人（听声音）」）；
 2. 每位参会者一张卡：句数、时间跨度、声纹库比对结果（`疑似 张总 相似度 87%`）、几句原文；
-3. 不确定是谁就点 **「▶ 听一段（15:05 起 6 秒）」**——直接从本场录音切一段 TA 说的话放出来，
-   反复听、对比着听都行；
+3. 不确定是谁就点 **「▶ 听一段（15:05 起 6 秒）」**——直接从本场录音取一段 TA 说的话放出来，
+   反复听、对比着听都行；**点下去就出声**（面板一打开就把每位的切片读进内存、把输出流开好，
+   实测点击到出声 10~40 毫秒；不走解码器、不写临时文件）；
 4. 填名字 → **保存并回填整场**：TA 在这场说的所有话一起改名，逐字稿和纪要自动重导；
    同时这个声音（这一场、这套设备的声纹）**学进声纹库**，下次同环境就能稳认。
 
 为什么这一步很值：标错人比不标更糟 —— 错误的声音样本会进库，之后每次开会都认错。听着声音起名，
 库才越用越准。已经命名的排后面（也能听，顺手核对有没有标错）；未命名的排前面，话多的更靠前。
 
-没有录音的场次（`SAVE_AUDIO=false`）面板照常打开，只是不显示试听按钮。
+没有录音的场次（`SAVE_AUDIO=false`）面板照常打开，只是不显示试听按钮；录音读不出来时同样
+不显示按钮（不给「点了没反应」的假希望），播放出错会在卡片上直接写原因。
 
 ## 说话人记忆（声纹库）
 
@@ -177,8 +180,12 @@
 **Q：翻译没反应 / 提示翻译失败？**
 多半是翻译服务的 Key 过期或余额不足。重新运行 `setup_env.py` 写入新 key（存入 Windows 凭据管理器），或更新 `.env` 里的 `OPENCODE_API_KEY`（或你所用服务的 key）即可，无需重装。
 
-**Q：Groq 限速了 / 断网了，会漏掉内容吗？**
-不会（前提是本机本地识别模型可用）。云端识别（`ASR_PROVIDER=groq`）失败时（限速、断网、key 失效）会自动切到本地识别继续跑，字幕会比平时慢一些（本地按 30 秒一批），但内容不丢；切换当次只提示一句「已自动切换本地识别」。想彻底避免上传音频或不受云端额度影响，可在 `.env` 里设 `ASR_PROVIDER=local` 永久改用本地识别。
+**Q：云端识别限速了 / 额度用尽了 / 断网了，会漏掉内容吗？**
+不会。程序按**回退链**依次降级（`ASR_FALLBACK` 可配，默认 `deepgram → groq → sensevoice → local`）：
+- 先试另一家云端（deepgram ↔ groq，仍是低延迟）；
+- 再退到本地 **SenseVoice**（`ASR_PROVIDER=sensevoice` 或回退；sherpa-onnx，无配额，本机实测 RTF≈0.12 → 逐句秒级字幕）；
+- 最后才是本地 faster-whisper（按 30 秒一批，较慢）。
+切换当次在状态栏提示一句；内容不丢。想彻底不上传音频：`ASR_PROVIDER=sensevoice`（快）或 `local`（慢）。
 
 **Q：没有声音进入字幕？**
 检查：① Windows 麦克风权限（设置 → 隐私 → 麦克风 → 允许桌面应用）；② 系统默认输入设备是否正确；
@@ -192,7 +199,7 @@
 
 ## 隐私说明
 
-- **音频**：仅在使用云端识别（Groq）时上传音频片段用于转写；使用 `ASR_PROVIDER=local` 时音频全程不出本机
+- **音频**：仅在使用云端识别（Deepgram / Groq）时上传音频片段用于转写；使用 `ASR_PROVIDER=sensevoice` 或 `local` 时音频全程不出本机
 - **文字**：外文原文会发送到你配置的翻译服务（用于翻译与生成纪要）
 - **密钥**：存于 **Windows 凭据管理器**（Windows Credential Locker，服务名 `meeting-bot`），不写入项目文件；`.env` 只保留非敏感配置（接口地址、模型、语言、目录等）。老版本遗留在 `.env` 里的明文密钥可一键迁移：
   ```bat
@@ -210,7 +217,9 @@
 meeting_bot/            核心代码
   capture.py            音频采集（扬声器回环 + 麦克风，双路混合）
   vad.py                语音活动检测/切句
-  asr.py                本地 faster-whisper / Groq 云端识别
+  asr.py                本地 whisper / SenseVoice 子进程引擎 + Groq 云端识别
+  asr_worker.py         本地识别子进程（whisper / sherpa-onnx SenseVoice；不加载 Qt）
+  asr_deepgram.py       Deepgram 云端识别（Nova，免费额度大、按分钟计费）
   translator.py         翻译与纪要（OpenAI 兼容接口）
   recorder.py           录制编排（多线程 + 事件）
   subtitle.py           字幕浮窗（回合分块/可拉伸/自动缩放）

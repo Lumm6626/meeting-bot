@@ -27,10 +27,16 @@ KEYRING_SERVICE = "meeting-bot"
 SECRET_ITEMS = (
     ("opencode_api_key", "OPENCODE_API_KEY"),
     ("groq_api_key", "GROQ_API_KEY"),
+    ("deepgram_api_key", "DEEPGRAM_API_KEY"),
     ("hf_token", "HF_TOKEN"),
 )
 
-ASR_PROVIDERS = ("local", "groq")
+# 识别引擎：
+#   local      本地 faster-whisper（子进程，批处理；本机 CPU 每次调用有 ~10 秒固定开销）
+#   sensevoice 本地 sherpa-onnx SenseVoice-Small（子进程，无配额，RTF≈0.12 → 秒级字幕）
+#   groq       Groq 云端 whisper（低延迟；实测免费层 100 次请求/天，逐句很快用光）
+#   deepgram   Deepgram 云端 Nova（低延迟；免费 $200 一次性额度、按分钟计费不限请求数）
+ASR_PROVIDERS = ("local", "groq", "deepgram", "sensevoice")
 # 纪要模板：standard 标准（现有顺序）| action_first 行动项优先 | bilingual 中英双语
 MINUTES_TEMPLATES = ("standard", "action_first", "bilingual")
 # 字幕显示模式：bilingual 中英对照（默认）| zh_only 只显示中文译文
@@ -65,16 +71,22 @@ class Settings:
     diarize_enabled: bool = True
     # 延迟调优：VAD 断句静音阈值（毫秒）/ 翻译上文参考条数 / 字幕专用快速模型
     vad_silence_ms: int = 480
-    translate_context_segments: int = 2
+    # 上文参考条数：每句都要把参考原文+译文塞进 prompt，是逐句翻译的 token 大头之一；
+    # 实测 1 句已能统一术语/人名，默认从 2 降到 1 省 ~15% 翻译 token，想更强可调回 2-4
+    translate_context_segments: int = 1
     translate_model_fast: str = ""
-    # 中文发言润色：修正同音错字、补标点（开启后中文段约 1~2 秒后原地替换为整理版）
-    polish_zh: bool = True
+    # 中文发言润色：修正同音错字、补标点（开启后中文段每句额外一次 LLM 请求，约 1~2 秒后
+    # 原地替换为整理版）。每句一次完整请求 = 中文会议 token 翻倍，默认关闭，需要再开
+    polish_zh: bool = False
     # 识别自动学习：会后从逐字稿挖掘术语注入识别提示词（全自动，本地存储）
     auto_terms: bool = True
     # 云端识别（Groq）：模型 / 语言提示（空=自动检测）/ 领域词表提示
     groq_asr_model: str = "whisper-large-v3"
     asr_language: str = ""
     asr_prompt: str = ""
+    # 配额护栏：Groq 免费层有请求限速（实测 whisper-large-v3 约 100 次/天），余量从限速
+    # 响应头读（x-ratelimit-*）。剩到这个次数以下时在状态栏提示一次（0 = 不提示）。
+    groq_quota_warn: int = 10
     # 纪要模板（见 MINUTES_TEMPLATES）：决定 minutes() 用哪套 prompt
     minutes_template: str = "standard"
     # 字幕显示模式（见 SUBTITLE_MODES）：bilingual 中英对照 | zh_only 只中文
@@ -103,6 +115,20 @@ class Settings:
     voiceprint_enabled: bool = True
     # 余弦相似度阈值：越高越保守（宁可认不出，不可认错人）；0.75 是实测较稳的默认值
     voiceprint_threshold: float = 0.75
+    # Deepgram 云端识别（ASR_PROVIDER=deepgram）：key / 模型 / 语种。
+    # 语种默认 en（nova-3 对英文最准）；中文会议不用手动改——adapter 见主语种识别为空
+    # 会自动换另一语种（en↔zh）并把整场主语种切过去（见 asr_deepgram.py）。
+    deepgram_api_key: str = ""
+    deepgram_asr_model: str = "nova-3"
+    deepgram_language: str = "en"
+    # 云端识别失败/额度用尽后的回退链（ASR_FALLBACK）：逗号分隔的 provider 名，
+    # 如 "groq,sensevoice"。留空 = 默认链（deepgram → groq,sensevoice；groq → local）
+    asr_fallback: str = ""
+    # 本地 SenseVoice 引擎（ASR_PROVIDER=sensevoice / 回退用）：模型目录（空=默认
+    # <项目根>/models/sense-voice）、线程数、语种（auto = 自动判断中英日韩粤）
+    sense_voice_model_dir: str = ""
+    sense_voice_num_threads: int = 4
+    sense_voice_language: str = "auto"
 
 
 def _clean_hf_token(raw: str) -> str:
@@ -133,6 +159,17 @@ def _float_env(name: str) -> float | None:
     if value <= 0:
         raise ConfigError(f"{name}={raw} 必须大于 0")
     return value
+
+
+def _int_env(name: str, default: int) -> int:
+    """读整数环境变量：未配置 / 非法 → default（容错：不为一个提示阀值把启动搞挂）。"""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
 
 
 def _bool_env(name: str, default: bool = True) -> bool:
@@ -235,6 +272,12 @@ def load_settings(env_path: Path | None = None) -> Settings:
     if provider not in ASR_PROVIDERS:
         raise ConfigError(f"ASR_PROVIDER={provider} 不合法：可选值 {'|'.join(ASR_PROVIDERS)}")
 
+    fallback_raw = (os.getenv("ASR_FALLBACK") or "").strip().lower()
+    for item in [x.strip() for x in fallback_raw.split(",") if x.strip()]:
+        if item not in ASR_PROVIDERS:
+            raise ConfigError(f"ASR_FALLBACK 里的 {item!r} 不合法："
+                              f"可选值 {'|'.join(ASR_PROVIDERS)}")
+
     template = (os.getenv("MINUTES_TEMPLATE") or "standard").strip().lower()
     if template not in MINUTES_TEMPLATES:
         raise ConfigError(f"MINUTES_TEMPLATE={template} 不合法："
@@ -261,19 +304,28 @@ def load_settings(env_path: Path | None = None) -> Settings:
         root=PROJECT_ROOT,
         groq_api_key=_keyring_get("groq_api_key")
         or (os.getenv("GROQ_API_KEY") or "").strip(),
+        deepgram_api_key=_keyring_get("deepgram_api_key")
+        or (os.getenv("DEEPGRAM_API_KEY") or "").strip(),
+        deepgram_asr_model=(os.getenv("DEEPGRAM_ASR_MODEL") or "nova-3").strip(),
+        deepgram_language=(os.getenv("DEEPGRAM_LANGUAGE") or "en").strip(),
+        asr_fallback=(os.getenv("ASR_FALLBACK") or "").strip(),
+        sense_voice_model_dir=(os.getenv("SENSEVOICE_MODEL_DIR") or "").strip(),
+        sense_voice_num_threads=_int_env("SENSEVOICE_NUM_THREADS", 4),
+        sense_voice_language=(os.getenv("SENSEVOICE_LANGUAGE") or "auto").strip(),
         asr_provider=provider,
         audio_source=(os.getenv("AUDIO_SOURCE") or "both").strip().lower(),
         asr_batch_seconds=_float_env("ASR_BATCH_SECONDS"),
         asr_batch_max_wait=_float_env("ASR_BATCH_MAX_WAIT"),
         diarize_enabled=(os.getenv("DIARIZE_ENABLED") or "true").strip().lower() not in ("false", "0", "no", "off"),
         vad_silence_ms=int(os.getenv("VAD_SILENCE_MS") or 480),
-        translate_context_segments=int(os.getenv("TRANSLATE_CONTEXT_SEGMENTS") or 2),
+        translate_context_segments=int(os.getenv("TRANSLATE_CONTEXT_SEGMENTS") or 1),
         translate_model_fast=(os.getenv("TRANSLATE_MODEL_FAST") or "").strip(),
-        polish_zh=(os.getenv("POLISH_ZH") or "true").strip().lower() not in ("false", "0", "no", "off"),
+        polish_zh=(os.getenv("POLISH_ZH") or "false").strip().lower() not in ("false", "0", "no", "off"),
         auto_terms=(os.getenv("AUTO_TERMS") or "true").strip().lower() not in ("false", "0", "no", "off"),
         groq_asr_model=(os.getenv("GROQ_ASR_MODEL") or "whisper-large-v3").strip(),
         asr_language=(os.getenv("ASR_LANGUAGE") or "").strip(),
         asr_prompt=(os.getenv("ASR_PROMPT") or "").strip(),
+        groq_quota_warn=_int_env("GROQ_QUOTA_WARN", 10),
         minutes_template=template,
         subtitle_mode=subtitle_mode,
         close_to_tray=_bool_env("CLOSE_TO_TRAY", True),

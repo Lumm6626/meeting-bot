@@ -6,18 +6,19 @@
 - 每个声纹一张卡：`发言人A` + 句数 / 时间跨度 + **声纹库匹配分数**（≈ 张总 87%）；
 - 名字用可编辑下拉框：已认识的姓名直接选，新人手输一次；
 - 示例发言（原文在前、译文在后）帮用户判断「这是谁的声音」；
-- **▶ 听一段**：直接从本场录音切 3~6 秒放给你听 —— 只靠文字猜到"谁在说"很容易
+- **▶ 听一段**：直接从本场录音取 3~6 秒放给你听 —— 只靠文字猜到"谁在说"很容易
   标错，而标错人会把脏样本学进声纹库，之后一直认错；
+  面板一打开就把每位的切片读进内存、把输出流开好，点下去立刻出声（不写临时文件、
+  不走解码器，见 ``audio_clip`` 模块头）；
 - 保存 → 整场回填姓名，同时把该声纹向量学进声纹库（下次自动认人）。
 """
 from __future__ import annotations
 
-from pathlib import Path
-
+from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
                              QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
-from .audio_clip import ClipPlayer, pick_window, write_clip
+from .audio_clip import Clip, ClipPlayer, PcmClip, pick_window, read_pcm
 
 
 def _fmt_clock(seconds: float) -> str:
@@ -56,16 +57,22 @@ class SpeakerLabelDialog(QDialog):
     """
 
     def __init__(self, speakers: list[dict], parent=None, known_names=(),
-                 clip_source: str | None = None, clip_dir: str | None = None,
-                 player=None):
+                 clip_source: str | None = None, player=None):
         super().__init__(parent)
         self.setWindowTitle("标记发言人（按声纹认人）")
         self.resize(600, 560)
         self._clip_source = str(clip_source) if clip_source else ""
-        self._clip_dir = Path(clip_dir) if clip_dir else None
         self._player = player if player is not None else ClipPlayer()
-        self._clip_files: list[Path] = []
+        self._clip_pcm: dict[str, PcmClip] = {}
+        self._clip_windows: dict[str, Clip] = {}
+        self._load_clips(speakers)
         self._inputs: dict[str, QComboBox] = {}
+        self._hints: dict[str, QLabel] = {}
+        self._playing_label = ""
+        # 播完把「正在播放…」收回来：播放器是普通对象，没法回调界面，用轮询
+        self._hint_timer = QTimer(self)
+        self._hint_timer.setInterval(200)
+        self._hint_timer.timeout.connect(self._sync_hint)
         self._original: dict[str, str] = {}
         self._pretty: dict[str, str] = {}
         self.names: dict[str, str] = {}
@@ -106,6 +113,11 @@ class SpeakerLabelDialog(QDialog):
 
         self.save_btn.clicked.connect(self._on_save)
         self.skip_btn.clicked.connect(self.reject)
+        # 预载 + 开流：这一步花掉开设备的几百毫秒，用户此时还在看卡片
+        try:
+            self._player.prepare(self._clip_pcm)
+        except Exception:            # 预载失败不该让面板打不开，点的时候再报错
+            pass
 
     # ------------------------------------------------------------------
     def _card(self, sp: dict) -> QFrame:
@@ -174,13 +186,25 @@ class SpeakerLabelDialog(QDialog):
         return card
 
     # ------------------------------------------------------------------
-    def _add_audition(self, sp: dict, lay: QVBoxLayout, label: str) -> None:
-        """给一张卡加「▶ 听一段」：从本场录音切一段该说话人的语音放出来。"""
-        if not self._clip_source or not sp.get("clips"):
-            return                          # 没录音 / 没区间：不显示按钮（别给假希望）
-        window = pick_window(sp["clips"])
-        if window is None:
+    def _load_clips(self, speakers: list[dict]) -> None:
+        """把每位发言人的试听切片读进内存（面板打开时一次读完，点下去就不用再碰磁盘）。"""
+        if not self._clip_source:
             return
+        for sp in speakers:
+            label = str(sp.get("label", ""))
+            window = pick_window(sp.get("clips") or [])
+            if not label or window is None:
+                continue
+            pcm = read_pcm(self._clip_source, window)
+            if pcm is not None:
+                self._clip_pcm[label] = pcm
+                self._clip_windows[label] = window
+
+    def _add_audition(self, sp: dict, lay: QVBoxLayout, label: str) -> None:
+        """给一张卡加「▶ 听一段」：从本场录音取一段该说话人的语音放出来。"""
+        if label not in self._clip_pcm:
+            return                          # 没录音 / 读不出来：不显示按钮（别给假希望）
+        window = self._clip_windows[label]
         row = QHBoxLayout()
         btn = QPushButton(f"▶ 听一段（{_fmt_clock(window.start)} 起 {window.seconds:.0f} 秒）")
         btn.setStyleSheet(
@@ -192,39 +216,46 @@ class SpeakerLabelDialog(QDialog):
         row.addWidget(btn, 0)
         row.addWidget(hint, 1)
         lay.addLayout(row)
+        self._hints[label] = hint
 
         def _play() -> None:
-            """播放这段：切到临时 wav 再交给播放器（一次只播一段）。"""
+            """播放这段：切片已在内存里，这里只换「当前播哪段」（一次只播一段）。"""
             try:
-                index = len(self._clip_files)
-                out = (self._clip_dir or Path(self._clip_source).parent) / (
-                    f".audition-{label}-{index}.wav")
-                clip_path = write_clip(self._clip_source, window, out)
-                if clip_path is None:
-                    hint.setText("这段录音读不出来（本场没保存音频？）")
-                    return
-                self._clip_files.append(clip_path)
-                if self._player.play(clip_path):
-                    hint.setText("正在播放…再点一次可重听")
-                else:
+                if not self._player.play(label):
                     hint.setText(getattr(self._player, "last_error", "") or "播放失败")
+                    return
+                self._playing_label = label
+                hint.setText("正在播放…")
+                if not self._hint_timer.isActive():
+                    self._hint_timer.start()
             except Exception as e:         # 试听失败不能连累整个标注流程
                 hint.setText(f"播放失败：{e}")
 
         btn.clicked.connect(_play)
 
+    def _sync_hint(self) -> None:
+        """播完把提示收回来（否则「正在播放…」会一直挂着骗人）。"""
+        if self._player.is_playing():
+            return
+        self._hint_timer.stop()
+        hint = self._hints.get(self._playing_label)
+        if hint is not None and hint.text() == "正在播放…":
+            hint.setText("已播完，再点一次可重听")
+        self._playing_label = ""
+
     def cleanup(self) -> None:
-        """停止播放并删掉试听临时文件（对话框关闭时由 app 调用）。"""
+        """停止播放并放掉音频设备（对话框关闭时调用；切片在内存里，没有临时文件要删）。"""
+        self._hint_timer.stop()
         try:
             self._player.stop()
         except Exception:
             pass
-        for path in self._clip_files:
+        closer = getattr(self._player, "close", None)
+        if callable(closer):
             try:
-                Path(path).unlink()
-            except OSError:
-                pass                       # Windows 上播放中删不掉：下次启动会被清理
-        self._clip_files.clear()
+                closer()
+            except Exception:
+                pass
 
     def done(self, result: int) -> None:   # noqa: N802（Qt 命名）
         self.cleanup()

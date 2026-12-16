@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import re
 import sys
-import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +25,7 @@ from .capture import AudioCapture, CaptureError
 from .config import (PROJECT_ROOT, ConfigError, Settings, load_settings,
                      secrets_source)
 from .export import export_all, meeting_dir, write_transcript
+from .logging_setup import setup_logging
 from .subtitle import SubtitleWindow
 from .speaker_dialog import SpeakerLabelDialog
 from .segment_label_dialog import SegmentLabelDialog
@@ -34,6 +35,8 @@ from .translator import Translator
 # 声纹库只依赖 numpy（几十毫秒）：可以在顶层 import；真正的 pyannote 模型在
 # voiceprints 内部惰性加载，不拖慢窗口出现。
 from .voiceprints import VoiceprintLibrary, compute_speaker_embeddings
+
+logger = logging.getLogger(__name__)
 
 
 # 重型依赖延迟导入：顶层 import 会连带加载 pyannote/torch/faster-whisper，
@@ -157,6 +160,20 @@ MINING_PROMPT = """你是会议术语挖掘助手。从下面的会议逐字稿�
 3) 中英文都行（英文缩写保留原样）；4) 宁缺毋滥，没有就输出空。
 逐字稿：
 {transcript}"""
+
+
+def _log_translator_usage(translator) -> None:
+    """把本会话翻译 token 用量写进日志（接口回报 usage 才有数；不参与任何逻辑）。"""
+    summary = getattr(translator, "usage_summary", None)
+    if not callable(summary):
+        return
+    try:
+        usage = summary()
+    except Exception:
+        return
+    logger.info("翻译 token 用量：请求 %s 次，输入 %s，输出 %s，合计 %s",
+                usage.get("requests"), usage.get("prompt_tokens"),
+                usage.get("completion_tokens"), usage.get("total_tokens"))
 
 
 def mine_terms(translator, transcript_md: str) -> list[str]:
@@ -595,9 +612,9 @@ class MainWindow(QMainWindow):
         self.bridge.cloud_status.connect(self._on_cloud_status)
         # 声纹库（本地 声纹库.json）：会后认「熟人」，改名即学习。IO 异常由库自己吞掉。
         self._voiceprints = VoiceprintLibrary()
-        # 试听（标记面板里「▶ 听一段」）：一个播放器复用，临时切片放系统临时目录
+        # 试听（标记面板里「▶ 听一段」）：一个播放器复用；面板打开时预载切片并开好
+        # 输出流，点下去就出声（切片在内存里，没有临时文件）
         self._clip_player = ClipPlayer()
-        self._clip_dir = Path(tempfile.gettempdir()) / "meeting-bot-audition"
         self._reset_voiceprints()
         # 关窗触发收尾时置 True：导出完成后由 _on_finished 直接退出应用
         # （只有 CLOSE_TO_TRAY=false 的旧语义会走到这里）
@@ -932,8 +949,10 @@ class MainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         """退出应用：先收托盘 / 浮窗，避免残留图标与隐藏窗口把进程留住。"""
+        logger.info("退出应用")
         try:
             self._clip_player.stop()      # 试听还在放：先停，别让音频设备拖着进程
+            self._clip_player.close()     # 关掉输出流（播放线程是 daemon，也要主动收）
         except Exception:
             pass
         self._hide_tray()
@@ -1052,8 +1071,17 @@ class MainWindow(QMainWindow):
         只在 groq 模式下探测；local 模式没有云端依赖，直接返回隐藏提示。
         """
         settings = self.settings
-        if (getattr(settings, "asr_provider", "local") or "local") != "groq":
-            return "hidden", "", False
+        provider = (getattr(settings, "asr_provider", "local") or "local")
+        if provider == "deepgram":
+            key = (getattr(settings, "deepgram_api_key", "") or "").strip()
+            if not key:
+                return ("error",
+                        "未配置 DEEPGRAM_API_KEY：将回退到其他识别引擎（字幕可能变慢）。"
+                        "到 console.deepgram.com 免费注册（送 $200 额度、不用绑卡），"
+                        "把 key 填进配置后重启程序。", False)
+            return "hidden", "", False        # Deepgram key 已配：不额外探测（省一个请求）
+        if provider != "groq":
+            return "hidden", "", False        # local / sensevoice：无云端依赖
         key = (getattr(settings, "groq_api_key", "") or "").strip()
         if not key:
             return ("error",
@@ -1248,6 +1276,7 @@ class MainWindow(QMainWindow):
             self._last_session = {"store": store, "title": title,
                                   "recorder": self.recorder, "translator": translator}
             self.bridge.status.emit("开始录制（等待语音…）")
+            logger.info("录制线程启动：session=%s（标题长度 %d 字）", session_id, len(title))
             self.recorder.start(title)
 
         threading.Thread(target=_boot, daemon=True).start()
@@ -1387,11 +1416,13 @@ class MainWindow(QMainWindow):
             return
         self._hidden_to_tray = True
         self.hide()
+        logger.info("界面收进托盘（后台整理中）：窗口已隐藏")
         self._tray_notify("会议已结束", BACKGROUND_HINT)
 
     def _stop(self):
         if not self.recorder:
             return
+        logger.info("用户点了「结束」：开始收尾（补译 + 生成纪要）")
         self.stop_btn.setEnabled(False)
         self.status.setText("正在收尾（补译 + 生成纪要）…")
         # 先收起界面再开线程：用户点完「结束」就腾出桌面（后台静默整理）
@@ -1416,6 +1447,7 @@ class MainWindow(QMainWindow):
                 transcript_path, minutes_path = export_all(
                     recorder.store, self.settings, title, started_at,
                     translator=recorder.translator)
+                _log_translator_usage(recorder.translator)
                 # 导出成功 = 本场已完整落盘：写 footer 关账，下次启动不再提示恢复
                 self._finish_journal(recorder.store)
                 self.bridge.finished.emit(True,
@@ -2198,9 +2230,12 @@ class MainWindow(QMainWindow):
         dlg = SpeakerLabelDialog(data, parent=self,
                                  known_names=self._voiceprints.people(),
                                  clip_source=self._session_audio_path() or None,
-                                 clip_dir=str(self._clip_dir),
                                  player=self._clip_player)
-        if dlg.exec():
+        try:
+            accepted = dlg.exec()
+        finally:
+            self._clip_player.close()     # 面板关了就把音频设备还回去
+        if accepted:
             self._apply_label_names(dlg.names)
 
     @staticmethod
@@ -2372,6 +2407,9 @@ class MainWindow(QMainWindow):
             setter(active)
 
     def _on_finished(self, ok: bool, msg: str):
+        logger.info("收尾完成：ok=%s %s", ok, str(msg).replace("\n", " "))
+        if not ok:
+            logger.error("导出失败：%s", msg)
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self._set_recording_state(False)
@@ -2464,15 +2502,28 @@ class MainWindow(QMainWindow):
 
 def main():
     """应用入口：创建窗口并进入事件循环（重型依赖由 _start 在后台惰性加载）。"""
+    # 日志尽量早接上（在 QApplication 之前）：启动阶段崩也能抓到栈。
+    # setup_logging 自己不抛异常：一个可写目录都找不到时返回 None（只是不写文件）。
+    log_path = setup_logging()
+    logging.getLogger(__name__).info("===== 启动 meeting-bot（日志：%s） =====",
+                                     log_path or "无（目录不可写）")
     app = QApplication(sys.argv)
     try:
         settings = load_settings()
     except ConfigError as e:
+        logging.getLogger(__name__).error("配置错误：%s", e)
         QMessageBox.critical(None, "配置错误", f"{e}\n\n请复制 .env.example 为 .env 并填写配置。")
         sys.exit(1)
+    logging.getLogger(__name__).info(
+        "配置：ASR_PROVIDER=%s WHISPER_MODEL=%s GROQ_ASR_MODEL=%s 输出目录=%s",
+        settings.asr_provider, settings.whisper_model,
+        getattr(settings, "groq_asr_model", ""), settings.output_dir)
     win = MainWindow(settings)
     win.show()
-    sys.exit(app.exec())
+    rc = app.exec()
+    # 这行只有「走完事件循环」才会写；日志里缺它 → 进程是被硬打断的（崩溃/被杀）
+    logging.getLogger(__name__).info("===== 正常退出（rc=%s） =====", rc)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

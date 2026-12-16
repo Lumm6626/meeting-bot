@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import types
+
 import openai
 import pytest
 
@@ -247,7 +249,11 @@ def test_translate_stream_with_context(monkeypatch):
 
 
 def test_system_translate_prompt_covers_meeting_context(monkeypatch):
-    """提示词升级：会议语境 + 识别错字/医学术语/数字/品牌名四条要求必须在系统提示里。"""
+    """提示词：会议语境 + 识别错字/医学术语/数字/产品名等核心要求必须在（精简版也要有）。
+
+    背景：旧版 176 token/次，一场 16 分钟的会单是重发它就 2.8 万 token（占全部
+    翻译 token 的 85%）→ 精简到 ~70 token；用字可改，但这几条要求不得丢。
+    """
     calls = []
 
     def fake_create(self, **kwargs):
@@ -259,8 +265,10 @@ def test_system_translate_prompt_covers_meeting_context(monkeypatch):
     t.translate("hello", "en")
     system = calls[0]["messages"][0]["content"]
     assert "只输出译文" in system                 # 核心要求不得退化
-    for keyword in ("医疗", "识别错字", "医学术语", "数字、比例、金额、日期", "品牌名"):
+    for keyword in ("医疗", "识别错字", "医学术语", "数字", "产品名", "地名"):
         assert keyword in system, keyword
+    assert len(system) <= 220, f"系统提示词不得再胀：现 {len(system)} 字"
+
 
 
 def test_parse_minutes_valid_json():
@@ -444,3 +452,140 @@ def test_polish_uses_polish_prompt_and_returns_text(monkeypatch):
     system = calls[0]["messages"][0]["content"]
     assert "整理" in system and "标点" in system
     assert "翻译" not in system.split("整理器")[0] or "整理器" in system
+
+
+# ---------------------------------------------------------------------------
+# token 用量统计（接口回报 usage 才计入；省 token 的度量手段）
+# ---------------------------------------------------------------------------
+class _Usage:
+    def __init__(self, prompt=100, completion=20):
+        self.prompt_tokens = prompt
+        self.completion_tokens = completion
+
+
+class _UsageChunk:
+    """流末尾的 usage 块：choices 为空、只带 usage（OpenAI 兼容流式约定）。"""
+
+    def __init__(self, usage):
+        self.choices = []
+        self.usage = usage
+
+
+def test_chat_records_usage_tokens(monkeypatch):
+    """非流式（translate / polish / 纪要）从响应 usage 累计 token。"""
+    def fake_create(self, **kwargs):
+        resp = FakeResponse("ok")
+        resp.usage = _Usage(120, 30)
+        return resp
+
+    monkeypatch.setattr("openai.resources.chat.completions.Completions.create", fake_create)
+    t = Translator(_settings())
+    assert t.translate("hello", "en") == "ok"
+    assert t.polish("你好") == "ok"
+    u = t.usage_summary()
+    assert (u["requests"], u["prompt_tokens"], u["completion_tokens"]) == (2, 240, 60)
+    assert u["total_tokens"] == 300
+
+
+def test_usage_missing_or_broken_is_harmless(monkeypatch):
+    """接口没回 usage（或结构怪）：统计跳过，翻译照常——统计不能反噬主流程。"""
+    def fake_create(self, **kwargs):
+        resp = FakeResponse("ok")
+        resp.usage = types.SimpleNamespace(prompt_tokens="oops", completion_tokens=None)
+        return resp
+
+    monkeypatch.setattr("openai.resources.chat.completions.Completions.create", fake_create)
+    t = Translator(_settings())
+    assert t.translate("hi", "en") == "ok"
+    u = t.usage_summary()
+    assert u["requests"] == 1 and u["prompt_tokens"] == 0 and u["total_tokens"] == 0
+
+
+def test_stream_usage_collected_from_final_chunk(monkeypatch):
+    """流式翻译：请求带 stream_options(include_usage)，从末块 usage 累计。"""
+    calls = []
+
+    def fake_create(self, **kwargs):
+        calls.append(kwargs)
+        return [_content_chunk("沙特"), _content_chunk("市场"),
+                _UsageChunk(_Usage(90, 15))]
+
+    monkeypatch.setattr("openai.resources.chat.completions.Completions.create", fake_create)
+    t = Translator(_settings())
+    t._thinking_disabled_ok = False
+    assert list(t.translate_stream("Saudi market", "en")) == ["沙特", "沙特市场"]
+    assert calls[0]["stream_options"] == {"include_usage": True}
+    u = t.usage_summary()
+    assert (u["requests"], u["prompt_tokens"], u["completion_tokens"]) == (1, 90, 15)
+
+
+def test_stream_options_unsupported_degrades(monkeypatch):
+    """接口不认 stream_options（400 类）→ 去掉它重试并记住（之后不再白撞）。"""
+    calls = []
+
+    def fake_create(self, **kwargs):
+        calls.append(kwargs)
+        if "stream_options" in kwargs:
+            raise openai.APIError("stream_options unsupported", request=None, body=None)
+        return [_content_chunk("ok")]
+
+    monkeypatch.setattr("openai.resources.chat.completions.Completions.create", fake_create)
+    t = Translator(_settings())
+    t._thinking_disabled_ok = False
+    assert list(t.translate_stream("x", "en")) == ["ok"]
+    assert len(calls) == 2 and "stream_options" not in calls[1]
+    assert t._stream_usage_ok is False
+    list(t.translate_stream("y", "en"))           # 后续请求不再带 stream_options
+    assert len(calls) == 3 and "stream_options" not in calls[2]
+
+
+def test_transient_rate_limit_does_not_disable_thinking_or_usage(monkeypatch):
+    """429 限速是瞬时错：走退避重试，**不能**把 thinking 禁用/usage 统计当成参数问题永久关掉。"""
+    import httpx
+
+    calls = []
+
+    def fake_create(self, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            resp = httpx.Response(429, request=httpx.Request("POST", "https://x"))
+            raise openai.RateLimitError("rate limited", response=resp, body=None)
+        return [_content_chunk("ok")]
+
+    monkeypatch.setattr("openai.resources.chat.completions.Completions.create", fake_create)
+    monkeypatch.setattr("meeting_bot.translator.time.sleep", lambda s: None)
+    t = Translator(_settings())
+    t._thinking_disabled_ok = None
+    assert list(t.translate_stream("x", "en")) == ["ok"]
+
+    assert len(calls) == 2
+    assert calls[1]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert calls[1]["stream_options"] == {"include_usage": True}
+    assert t._thinking_disabled_ok is True
+    assert t._stream_usage_ok is True
+
+
+def test_param_error_degrade_only_when_unknown(monkeypatch):
+    """已确认支持过的参数（flag=True）不再因一次报错被翻成 False。"""
+    import httpx
+
+    calls = []
+
+    def fake_create(self, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            resp = httpx.Response(400, request=httpx.Request("POST", "https://x"))
+            raise openai.BadRequestError("bad request", response=resp, body=None)
+        return [_content_chunk("ok")]
+
+    monkeypatch.setattr("openai.resources.chat.completions.Completions.create", fake_create)
+    monkeypatch.setattr("meeting_bot.translator.time.sleep", lambda s: None)
+    t = Translator(_settings())
+    t._thinking_disabled_ok = True        # 已知支持
+    t._stream_usage_ok = True             # 已知支持
+    assert list(t.translate_stream("x", "en")) == ["ok"]
+    assert len(calls) == 2
+    # 两个参数都保留（不降级），且仍带 thinking / stream_options
+    assert calls[1]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert calls[1]["stream_options"] == {"include_usage": True}
+    assert t._thinking_disabled_ok is True and t._stream_usage_ok is True

@@ -154,7 +154,7 @@ def _fake_label_dialog(monkeypatch):
         instances: list[dict] = []
 
         def __init__(self, speakers, parent=None, known_names=(),
-                     clip_source=None, clip_dir=None, player=None):
+                     clip_source=None, player=None):
             self.speakers = speakers
             self.known = list(known_names)
             self.clip_source = clip_source     # 本场录音（试听用，可空）

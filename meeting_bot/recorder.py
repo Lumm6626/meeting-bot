@@ -2,6 +2,7 @@
 """录制编排：串联捕获→切句→识别→标注→翻译→存储。"""
 from __future__ import annotations
 
+import logging
 import queue
 import re
 import threading
@@ -14,13 +15,16 @@ from typing import Callable
 import numpy as np
 import soundfile as sf
 
-from .asr import ASREngine, CloudASREngine
+from .asr import ASREngine, CloudASREngine, SenseVoiceEngine
+from .asr_deepgram import DeepgramASREngine
 from .capture import SOURCE_BOTH, AudioCapture
 from .config import ConfigError, Settings
 from .diarization import Diarizer, assign_speakers
 from .transcript import Segment, TranscriptStore
 from .translator import TranslationError, Translator
 from .vad import UtteranceBuffer
+
+logger = logging.getLogger(__name__)
 
 SegmentEvent = Callable[[Segment], None]
 StatusEvent = Callable[[str], None]
@@ -46,8 +50,10 @@ ASR_BATCH_SECONDS = 30.0      # 攒够 30 秒音频触发一批识别
 ASR_BATCH_MAX_WAIT = 35.0     # 静默会议兜底：最老语句积压 35 秒墙钟也强制识别
 ASR_POLL_TIMEOUT = 0.5        # 识别 worker 轮询间隔（无新语句也要醒来查 max-wait）
 ASR_JOIN_TIMEOUT = 180.0      # stop() 等识别线程把收尾批（最后 30s+ 音频）识别完的上限
-# 云端识别（groq）不可用时自动切本地的告警文案：只在回退那一刻报一次
+# 云端识别不可用时自动降级的告警文案：只在回退那一刻报一次
 ASR_FALLBACK_MESSAGE = "[警告] 云端识别不可用，已自动切换本地识别（速度会变慢，但不会丢句）"
+# 切到另一家云端（deepgram ↔ groq，还是低延迟）时的文案：不要吓用户说「变慢了」
+ASR_FALLBACK_CLOUD_MESSAGE = "[警告] 当前云端识别不可用，已自动切换备用云端识别（仍为低延迟）"
 
 
 def map_local_labels(prev_labeled: list[tuple[float, float, str]],
@@ -87,6 +93,9 @@ def map_local_labels(prev_labeled: list[tuple[float, float, str]],
 
 
 class Recorder:
+    # 低延迟 provider：逐句即发（不攒 30s 批）——云端两家 + 本地 SenseVoice（RTF≈0.12）
+    _STREAMING_PROVIDERS = ("groq", "deepgram", "sensevoice")
+
     def __init__(self, settings: Settings, session_id: str = "",
                  capture: AudioCapture | None = None,
                  asr: ASREngine | None = None,
@@ -109,8 +118,11 @@ class Recorder:
         self._settings = settings
         self._session_id = session_id or datetime.now().strftime("%Y%m%d_%H%M%S")
         self._audio_source = audio_source
-        # 云端识别（groq）：每条语句到达即识别（不再攒批），getattr 兜住旧构造的 Settings
+        # 识别 provider：local / sensevoice（本地子进程）/ groq / deepgram（云端）
         self._asr_provider = (getattr(settings, "asr_provider", "local") or "local").strip().lower()
+        # 云端失败后的回退链（整场只降级一次，首次降级时才算）：默认 deepgram →
+        # groq → sensevoice → local；groq → local（历史行为）；可用 ASR_FALLBACK 显式指定
+        self._fallback_queue: list[str] | None = None
         # 攒批阈值：.env 里显式配置则以后者为准，否则用模块常量（测试 monkeypatch 常量生效）
         self._asr_batch_seconds = (getattr(settings, "asr_batch_seconds", None)
                                    or ASR_BATCH_SECONDS)
@@ -153,6 +165,7 @@ class Recorder:
         # 云端识别失败时是否已回退过本地引擎：只回退一次（回退后再失败不再重试，
         # 否则云端挂掉 + 本地也挂时会无限重试同一批音频）
         self._asr_fallback_used = False
+        self._asr_closed = False          # 本地识别子进程已收（stop() 幂等用）
         # 识别线程已收尾（批队列全部产出）：翻译 worker 必须等到它才排空退出，
         # 否则收尾批的语句入队时 worker 已因「生产者完结 + 队列空」退出 → 无人翻译。
         self._asr_finished = threading.Event()
@@ -255,11 +268,12 @@ class Recorder:
             self._say(f"[警告] 语句事件回调异常：{e}")
 
     def _say(self, msg: str) -> None:
-        """向状态栏投一条消息。
+        """向状态栏投一条消息（同时写运行日志：状态栏一闪而过、事后查不到）。
 
         回调异常一律吞掉：状态栏（UI/日志）出问题绝不能反噬识别线程 —— 回退、
         收尾等关键切换都紧接着 _say 往下走，异常直穿会让整场字幕停更。
         """
+        logger.info("状态：%s", msg)
         for fn in self._status:
             try:
                 fn(msg)
@@ -344,6 +358,12 @@ class Recorder:
             return
         self.title = title
         self._started_at = datetime.now()
+        self._asr_closed = False          # 本场重开（Recorder 可能被复用）
+        self._fallback_queue = None       # 回退链重新算（上一场可能已耗完）
+        if getattr(self._asr, "_closing", False):
+            self._asr = None              # 上一场 close() 过的引擎（终态）不能再用
+        logger.info("录制开始：title=%r provider=%s whisper_model=%s",
+                    title, self._asr_provider, getattr(self._settings, "whisper_model", ""))
         self._say("开始录制（等待语音…）")
         self._producer_done.clear()
         self._worker_done.clear()
@@ -421,9 +441,10 @@ class Recorder:
         with self._asr_batch_lock:
             if not self._asr_batch:
                 return False
-            if self._asr_provider == "groq":
-                # 云端识别单次延迟低（约 1s），攒批只会白白增加字幕延迟：
-                # 有积压就出批（通常恰好 1 条 VAD 语句）。阈值退化为 0 的效果。
+            if self._asr_provider in self._STREAMING_PROVIDERS:
+                # 低延迟 provider（云端 groq/deepgram 约 1s；本地 SenseVoice RTF≈0.12
+                # → VAD 断句后 0.2~0.7s）：攒批只会白白增加字幕延迟。有积压就出批
+                # （通常恰好 1 条 VAD 语句）——阈值退化为 0 的效果。
                 return True
             pending = sum(len(a) for _, a in self._asr_batch)
             waited = time.monotonic() - self._asr_batch_first_at
@@ -463,7 +484,7 @@ class Recorder:
         不用 try/except TypeError 兜 —— 那会把 transcribe 内部真出现的
         TypeError 一起吞掉，掩盖 bug）。
         """
-        if isinstance(self._asr, CloudASREngine):
+        if isinstance(self._asr, (CloudASREngine, DeepgramASREngine)):
             return self._asr.transcribe(audio, should_stop=self._stop.is_set)
         return self._asr.transcribe(audio)
 
@@ -490,58 +511,104 @@ class Recorder:
     def _make_asr_engine(self):
         """按当前 provider 惰性构造识别引擎（首批语句到来时调用）。
 
-        groq 模式走云端 client：没有 500MB 模型下载，也不用等首句识别预热；
-        本地模式加载 faster-whisper 模型。回退到本地后 provider 已置 "local"，
-        这里自然构造本地引擎。
+        - groq / deepgram：云端 client（低延迟；都接管 on_notice 把配额/额度提示
+          投到状态栏）
+        - sensevoice：sherpa-onnx SenseVoice 子进程（无配额，本机实测 RTF≈0.12
+          → 逐句秒级出字幕）
+        - local：faster-whisper 子进程（批处理；本机 CPU 每次调用 ~10 秒固定开销）
+        本地引擎一律住在 asr_worker 子进程里：本进程不加载 CTranslate2 / onnx 模型
+        （在 Qt 进程里加载 CTranslate2 会段错误，见 asr.py 开头说明）。
         """
-        if self._asr_provider == "groq":
-            return CloudASREngine(self._settings)
+        provider = self._asr_provider
+        if provider == "groq":
+            return CloudASREngine(self._settings, on_notice=self._say)
+        if provider == "deepgram":
+            return DeepgramASREngine(self._settings, on_notice=self._say)
+        if provider == "sensevoice":
+            return SenseVoiceEngine(self._settings)
         return ASREngine(self._settings)
 
-    def _fallback_to_local(self) -> bool:
-        """云端识别不可用 → 永久切到本地引擎（整场只切一次）。
+    def _fallback_candidates(self) -> list[str]:
+        """云端失败后的回退顺序（ASR_FALLBACK 可配；不配用内置默认链）。
 
-        返回 True 表示「已切到本地，可以用同一批音频重试」；返回 False 表示不该切
-        （本来就是本地 / 已经切过）或本地引擎起不来（此时保持原状，交给调用方按
-        普通失败丢弃该批）。
-
-        为什么只切一次：云端挂掉时每批都会失败，若每次都重建本地引擎，会把
-        WhisperModel 的加载开销（数百 MB）反复付一遍；且「回退后再失败」若仍重试，
-        同一批音频会无限循环重试，识别线程等于窒息。
-
-        两道守卫看起来冗余（provider 一改就出不了 groq 分支），但语义不同：
-        provider 决定「往后用哪个引擎」，_asr_fallback_used 记录「这次录制已降级过」。
-        将来若要做「云端恢复后切回 groq」，只有后者能把「最多降级一次」这条契约
-        钉住，故两者都保留。
+        deepgram → groq → sensevoice → local：先把另一家云试了（免费额度大），
+        再退本地 SenseVoice（无配额、秒级），最后才是本地 whisper 批处理。
+        groq → local：历史行为（免费额度只剩 100 次/天，且接续的本地传统上就是 whisper）。
         """
-        if self._asr_provider != "groq" or self._asr_fallback_used:
+        raw = (getattr(self._settings, "asr_fallback", "") or "").strip()
+        if raw:
+            items = [p.strip().lower() for p in raw.split(",") if p.strip()]
+        elif self._asr_provider == "deepgram":
+            items = ["groq", "sensevoice", "local"]
+        else:
+            items = ["local"]
+        return [p for p in items if p != self._asr_provider]
+
+    def _fallback_to_local(self) -> bool:
+        """云端识别不可用 → 按回退链切下一个 provider（整场只降级一次）。
+
+        返回 True 表示「已切到可用引擎，可以用同一批音频重试」；False 表示不该切
+        （本来就是本地 provider）或后面全部起不来（交给调用方按丢批处理）。
+
+        为什么不会循环：回退队列弹一个少一个（链走完就丢批）；而且一旦落到本地
+        provider（local/sensevoice），第一道守卫就不再允许降级；队列也就保证了
+        不会每批重建引擎（模型加载开销反复付）。
+        云端→备选云端（如 deepgram→groq）后若备选云端也挂，下一批会继续把队列
+        里剩下的（sensevoice/local）弹出来试，直到有能用。
+        """
+        # 允许降级的 provider：云端两家 + sensevoice（模型文件在、但 sherpa_onnx 缺失/
+        # onnx 损坏这种**运行期**故障只发生在 transcribe 时 → 必须还能继续沿链落到 local，
+        # 否则会永远卡在 sensevoice。到 local 就到底了（不再降级）。
+        if self._asr_provider not in ("groq", "deepgram", "sensevoice"):
             return False
-        if self._stop.is_set() and not self._local_model_cached():
-            # 已收到停止信号，且本地模型没缓存：此刻加载要下载数百 MB（几十秒到
-            # 几分钟），会把「点结束」变成界面卡死 → 按普通丢批处理。
-            # 反过来，模型已在本地缓存（加载几秒）时必须允许回退：短会/说完就按结束
-            # 时，收尾批往往是唯一的一批，放弃回退就等于整场没有字幕（线上实测踩到过）。
-            return False
-        # 先落状态再构造：构造若抛异常，也不能再次进入回退分支（防重复告警/重试）
-        self._asr_provider = "local"
-        self._asr_fallback_used = True
-        # 先告警再构造：本地模型首次加载可能要几十秒（未缓存时还要下载数百 MB），
-        # 用户需要立刻知道「字幕为什么停了」，而不是盯着一片空白等。状态回调只报
-        # 一次 —— _asr_fallback_used 已置位，后续批次不会再走本分支。
+        if self._fallback_queue is None:
+            self._fallback_queue = self._fallback_candidates()
+        last_error: Exception | None = None
+        while self._fallback_queue:
+            candidate = self._fallback_queue.pop(0)
+            if (candidate == "local" and self._stop.is_set()
+                    and not self._local_model_cached()):
+                # 已收到停止信号、本地 whisper 模型又没缓存：此刻加载要下载几百 MB
+                # （几十秒到几分钟），会把「点结束」变成界面卡死 → 跳过这个候选。
+                # （模型已在缓存时仍必须回退：短会收尾批往往是唯一的一批，
+                #   放弃回退就等于整场没字幕——线上实测踩到过。）
+                logger.info("不回退 local：已收到停止信号且本地模型未缓存")
+                continue
+            # 先落状态再构造：构造若抛异常，也不能再次进入回退分支（防重复告警/重试）
+            self._asr_provider = candidate
+            self._asr_fallback_used = True
+            try:
+                engine = self._make_asr_engine()
+            except Exception as e:
+                last_error = e
+                logger.error("回退目标 %s 启动失败：%s", candidate, e)
+                continue
+            # 真的切成了才报（只报一次）：切到云端备用 vs 切到本地文案不同
+            self._say(ASR_FALLBACK_CLOUD_MESSAGE if candidate in ("groq", "deepgram")
+                      else ASR_FALLBACK_MESSAGE)
+            logger.warning("识别引擎不可用 → 回退到 %s（本场后续不再走原引擎）", candidate)
+            # 旧引擎退休：把它的子进程/连接池收掉（否则等 GC 才释放）
+            old, self._asr = self._asr, engine
+            if old is not None and old is not engine:
+                close = getattr(old, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+            return True
+        if last_error is None:
+            return False                  # 全被守卫跳过（停止中 + 未缓存）：不改状态
+        # 链路走完都没起来：宣布本场不再有字幕（保留一次性告警标记，避免调用方再报一遍）
         self._say(ASR_FALLBACK_MESSAGE)
-        try:
-            engine = self._make_asr_engine()      # provider 已置 local → 本地引擎
-        except Exception as e:
-            # 本地模型也起不来（首次下载失败/磁盘满）：保持 self._asr 为 None，
-            # 让后续批次按 provider=local 再试一次构造。这里已经宣判「本场不再有
-            # 字幕」，故先置一次性告警标记：调用方别再拿云端那条异常再报一遍
-            # （那会把原因归错到 key 上，还多刷一条同样的结论）。
-            self._asr = None
-            self._asr_engine_error_said = True
-            self._say(f"[警告] 本地识别引擎无法启动，本场不再有字幕：{e}")
-            return False
-        self._asr = engine
-        return True
+        self._asr = None
+        self._asr_engine_error_said = True
+        logger.error("识别引擎回退失败：%s", last_error)
+        if self._asr_provider == "local":
+            self._say(f"[警告] 本地识别引擎无法启动，本场不再有字幕：{last_error}")
+        else:
+            self._say(f"[警告] 识别引擎回退均失败，本场不再有字幕：{last_error}")
+        return False
 
     def _transcribe_batch(self, batch: list[tuple[int, np.ndarray]]) -> None:
         if not batch:
@@ -570,6 +637,8 @@ class Recorder:
         except Exception as e:
             # 云端模式失败（限速/断网/key 失效/结构异常）时先尝试降级：切本地引擎
             # 立即重跑同一批音频 —— 用户最不能接受的是「整场没有字幕」，慢一点可以。
+            logger.warning("识别批失败（provider=%s，%d 句）：%s: %s",
+                           self._asr_provider, len(batch), type(e).__name__, e)
             fallback_ok = self._fallback_to_local()
             if fallback_ok:
                 try:
@@ -586,9 +655,15 @@ class Recorder:
                 # 缺 key 时 CloudASREngine 构造抛 ConfigError 也落在这里（告警里带原因）。
                 # CloudASRConfigError 是 ConfigError 的子类（key 无效/无权限），
                 # 所以下面这一个分支同时覆盖「缺 key」与「key 无效」两种配置类错误。
-                if isinstance(e, ConfigError):
-                    # 配置错误是持续性的：首次失败后每句都会再失败，只报一次即可，
-                    # 否则状态栏被同一句警告刷满、字幕反而看不见。
+                # 只在「流式 provider（逐句即发）+ 回退链已耗尽」或配置错误时锁成一次告警；
+                # 本地 whisper 的持续失败沿用旧语义（每批各告警一次）
+                chain_exhausted = (bool(self._asr_fallback_used)
+                                   and not self._fallback_queue
+                                   and self._asr_provider in self._STREAMING_PROVIDERS)
+                if isinstance(e, ConfigError) or chain_exhausted:
+                    # 持续性错误（配置错 / 回退链已耗尽）：首次失败后每句都会再失败，
+                    # 只报一次即可 —— 否则状态栏被同一句警告刷满（sensevoice 逐句即发，
+                    # 不锁会变成每句一条），字幕反而看不见。
                     if self._asr_engine_error_said:
                         return
                     self._asr_engine_error_said = True
@@ -791,7 +866,7 @@ class Recorder:
                         self._stream_translate(seg)
                 except TranslationError:
                     seg.translation = ""   # 会议结束后统一补译
-                    self._say(f"[警告] 翻译失败（{seg.text[:20]}…），已保留原文")
+                    self._say(f"[警告] 翻译失败（第 {seg.seq} 句，{seg.lang or '?'}），已保留原文")
                 except Exception as e:
                     # 意外异常（openai 库边界异常、回调异常等）不得杀死 worker：
                     # 否则后续语句只入库、永不翻译、永不 emit（审查 N2）。
@@ -913,6 +988,22 @@ class Recorder:
                 continue
 
     def stop(self) -> None:
+        """收尾（外层只管把录音文件与本地识别子进程收干净，异常也收）。
+
+        _stop_impl 内部分几步都可能抛（补译 / 标注 / 导出前的收尾）：不管怎样，
+        最后都必须把 wav 封口（否则文件没头尾、下次启动会当成未完成录制）并把
+        本地识别子进程收掉（否则一个抱着模型的子进程会在后台活着）。
+        """
+        try:
+            self._stop_impl()
+        finally:
+            # 兜底封口（幂等）：主循环正常退出时已在 finally 关过；此处覆盖「start 被取消」
+            # 或主循环未能运行的路径，确保录音文件不会一直挂着未 flush。
+            self._close_audio_sink()
+            self._close_asr_engine()
+            logger.info("录制结束：已收尾（%d 句）", len(self._store.segments()))
+
+    def _stop_impl(self) -> None:
         self._stop.set()
         self._capture.stop()
         if self._running.is_set():
@@ -932,6 +1023,10 @@ class Recorder:
                               "（尾部语句可能缺失）")
             # join 超时兜底：翻译 worker 不能因为识别线程卡死而永远等下去
             self._asr_finished.set()
+        # 识别线程已经退出（或放弃等它）→ 立刻收掉本地识别子进程：
+        # 不必等后面的补译/标注（那可能还要几十秒到几分钟），子进程抱着几百 MB
+        # 模型干等不划算。_close_asr_engine 幂等，外层 finally 再调一次无害。
+        self._close_asr_engine()
         worker = self._translate_thread
         if worker is not None and worker.is_alive():
             # 只等 queue.empty() 不够：worker 可能已取走最后一条却还没 emit。
@@ -971,6 +1066,19 @@ class Recorder:
             diar.join(timeout=DIARIZE_JOIN_TIMEOUT)
             if diar.is_alive():
                 self._say(f"[警告] 说话人标注线程未在 {DIARIZE_JOIN_TIMEOUT:.0f} 秒内退出")
-        # 兜底封口（幂等）：主循环正常退出时已在 finally 关过；此处覆盖「start 被取消」
-        # 或主循环未能运行的路径，确保录音文件不会一直挂着未 flush。
-        self._close_audio_sink()
+
+    def _close_asr_engine(self) -> None:
+        """收掉本地识别子进程（幂等）：整场结束不该留一个抱着模型的孤儿进程。
+
+        云端引擎没有 close()，getattr 兜住（测试注入的假引擎也没这个方法）。
+        """
+        if self._asr_closed:
+            return
+        self._asr_closed = True
+        close = getattr(self._asr, "close", None)
+        if not callable(close):
+            return
+        try:
+            close()
+        except Exception as e:       # 收尾失败不能影响产物导出
+            logger.info("关闭本地识别子进程失败（不影响产物）：%s", e)

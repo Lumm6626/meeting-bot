@@ -1,7 +1,14 @@
 # -*- coding: utf-8 -*-
+import base64
+import json
+import sys
+import threading
+import time
+import types
+
 import numpy as np
 
-from meeting_bot.asr import ASREngine
+from meeting_bot.asr import ASREngine, ASREngineError
 
 
 def _settings():
@@ -9,32 +16,185 @@ def _settings():
     return Settings("https://x", "sk-test", "m1", "m2", "medium", "", None, None)
 
 
-class FakeSeg:
-    start, end, text = 0.0, 1.5, " Hello world. "
+_FAKE_WORKER = r'''
+import base64, json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op", "transcribe")
+    if op == "quit":
+        break
+    rate = req.get("rate") or 16000
+    if rate == 8888:
+        os._exit(3)          # 模拟子进程当场死亡（段错误 / 被杀）
+    if rate == 9999:
+        sys.stdout.write(json.dumps({"ok": False, "error": "模型炸了"}) + "\n")
+        sys.stdout.flush()
+        continue
+    n = len(base64.b64decode(req.get("pcm16") or "")) // 2
+    seg = {"start": 0.0, "end": 1.5, "text": f"n={n}", "lang": "en"}
+    sys.stdout.write(json.dumps({"ok": True, "segments": [seg]}) + "\n")
+    sys.stdout.flush()
+'''
 
 
-class FakeTranscribe:
-    def __init__(self):
-        self.segments = [FakeSeg()]
-        self.language = "en"
+def _spawn_fake_worker(tmp_path):
+    """造一个「假识别子进程」的启动器：先写脚本，再像真启动器一样 Popen 它。"""
+    import subprocess
+
+    script = tmp_path / "fake_asr_worker.py"
+    script.write_text(_FAKE_WORKER, encoding="utf-8")
+    seen_models: list[str] = []
+
+    def spawn(model_name):
+        seen_models.append(model_name)
+        return subprocess.Popen(
+            [sys.executable, str(script)], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", bufsize=1)
+
+    return spawn, seen_models
 
 
-class FakeModel:
-    def __init__(self, *a, **k):
-        pass
+def test_local_engine_talks_to_worker_subprocess(tmp_path):
+    """本地引擎**不在本进程碰模型**：把 PCM 交给子进程，把段映射回 Segment。"""
+    spawn, seen_models = _spawn_fake_worker(tmp_path)
+    engine = ASREngine(_settings(), spawn=spawn)
+    try:
+        segs = engine.transcribe(np.zeros(16000, dtype=np.float32))
+        assert seen_models == ["medium"]          # 模型名透传给子进程
+        assert [(s.start, s.end, s.text, s.lang) for s in segs] == [
+            (0.0, 1.5, "n=16000", "en")]        # PCM 真的过去了（16000 个采样）
+        assert engine.transcribe(np.zeros(3200, dtype=np.float32))[0].text == "n=3200"
+        assert len(seen_models) == 1              # 子进程常驻复用，不每批重起
+    finally:
+        engine.close()
 
-    def transcribe(self, audio, **kwargs):
-        assert kwargs["language"] is None, "必须开启自动语种检测"
-        return [FakeSeg()], type("Info", (), {"language": "en"})()
+
+def test_local_engine_restarts_after_worker_death(tmp_path):
+    """子进程当场死亡（段错误/被杀）只当这一批失败；下一批自动重启，不用人工介入。"""
+    spawn, seen_models = _spawn_fake_worker(tmp_path)
+    engine = ASREngine(_settings(), spawn=spawn)
+    try:
+        engine.transcribe(np.zeros(1600, dtype=np.float32))
+        with pytest.raises(ASREngineError, match="异常退出"):
+            engine.transcribe(np.zeros(1600, dtype=np.float32), sample_rate=8888)
+        # 下一批：自动重起子进程，照常出结果
+        segs = engine.transcribe(np.zeros(800, dtype=np.float32))
+        assert segs[0].text == "n=800"
+        assert len(seen_models) == 2
+    finally:
+        engine.close()
 
 
-def test_transcribe_maps_segments(monkeypatch):
-    monkeypatch.setattr("meeting_bot.asr.WhisperModel", FakeModel)
-    engine = ASREngine(_settings())
-    segs = engine.transcribe(np.zeros(16000, dtype=np.float32))
-    assert len(segs) == 1
-    assert segs[0].text == "Hello world."
-    assert segs[0].lang == "en"
+def test_local_engine_wraps_worker_error(tmp_path):
+    """子进程报错（ok=false）→ ASREngineError（带原因），不把调用方弄死。"""
+    spawn, _ = _spawn_fake_worker(tmp_path)
+    engine = ASREngine(_settings(), spawn=spawn)
+    try:
+        with pytest.raises(ASREngineError, match="模型炸了"):
+            engine.transcribe(np.zeros(160, dtype=np.float32), sample_rate=9999)
+        # 报错不会把子进程带走：下一批照常
+        assert engine.transcribe(np.zeros(160, dtype=np.float32))[0].text == "n=160"
+    finally:
+        engine.close()
+
+
+def test_local_engine_close_is_idempotent(tmp_path):
+    """close() 可重复调（Recorder.stop() 与退出路径都会调），且是终态。"""
+    spawn, seen = _spawn_fake_worker(tmp_path)
+    engine = ASREngine(_settings(), spawn=spawn)
+    engine.transcribe(np.zeros(160, dtype=np.float32))
+    engine.close()
+    engine.close()                                   # 幂等
+    assert engine._proc is None
+    # 终态：close 后不再重起子进程（否则 stop() 后晚到的批次会泄一个新的子进程）
+    with pytest.raises(ASREngineError, match="已关闭"):
+        engine.transcribe(np.zeros(160, dtype=np.float32))
+    assert len(seen) == 1, "close() 之后不得再起子进程"
+
+
+def test_local_engine_close_does_not_wait_for_stuck_worker(tmp_path):
+    """识别线程还持着锁（卡在等子进程）：close() 不能无限等 —— 2 秒拿不到锁就强杀。"""
+    spawn, _ = _spawn_fake_worker(tmp_path)
+    engine = ASREngine(_settings(), spawn=spawn)
+    engine.transcribe(np.zeros(160, dtype=np.float32))
+    engine._lock.acquire()                    # 模拟 transcribe 正在持锁等响应
+    try:
+        t0 = time.monotonic()
+        closer = threading.Thread(target=engine.close, daemon=True)
+        closer.start()
+        closer.join(timeout=10)
+        assert not closer.is_alive(), "close() 被识别线程拖住了"
+        assert time.monotonic() - t0 < 8.0
+    finally:
+        engine._lock.release()
+    assert engine._proc is None, "拿不到锁也要把子进程杀掉/丢掉"
+
+
+def test_worker_serve_handles_bad_lines_and_quit():
+    """子进程协议循环：垃圾行/未知操作/quit 都不能把循环搞死。"""
+    import io
+
+    from meeting_bot.asr_worker import serve
+
+    class FakeSeg:
+        start, end, text = 0.0, 1.25, " Hello world. "
+
+    class FakeModel:
+        def transcribe(self, audio, **kwargs):
+            assert kwargs["language"] is None, "必须开启自动语种检测"
+            assert kwargs["vad_filter"] is True
+            return [FakeSeg()], types.SimpleNamespace(language="en")
+
+    pcm = base64.b64encode(np.zeros(1600, dtype="<i2").tobytes()).decode("ascii")
+    req = json.dumps({"op": "transcribe", "rate": 16000, "pcm16": pcm})
+    lines = ["", "   ", "not json", req, json.dumps({"op": "bogus"}),
+             json.dumps({"op": "quit"}), req]
+    out = io.StringIO()
+    served = {"n": 0}
+
+    def build():
+        served["n"] += 1
+        return FakeModel()
+
+    serve(build, lines, out)                  # quit 后剩余的行不再处理
+    resps = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+    assert [r.get("ok") for r in resps] == [True, False]   # 成功一条 + 未知操作一条
+    assert resps[0]["segments"] == [{"start": 0.0, "end": 1.25,
+                                     "text": "Hello world.", "lang": "en"}]
+    assert served["n"] == 1                    # 模型只构建一次（常驻复用）
+
+
+def test_worker_serve_reports_model_build_failure():
+    """模型加载失败：回 ok=false + 原因，下次请求再试（不把子进程打死）。"""
+    import io
+
+    from meeting_bot.asr_worker import serve
+
+    pcm = base64.b64encode(np.zeros(160, dtype="<i2").tobytes()).decode("ascii")
+    req = json.dumps({"op": "transcribe", "rate": 16000, "pcm16": pcm})
+    lines = [req, req]
+    out = io.StringIO()
+    calls = {"n": 0}
+
+    class FakeModel:
+        def transcribe(self, audio, **kwargs):
+            return [], types.SimpleNamespace(language="en")
+
+    def build():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("模型下载失败")
+        return FakeModel()
+
+    serve(build, lines, out)
+    resps = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+    assert resps[0]["ok"] is False and "模型下载失败" in resps[0]["error"]
+    assert resps[1] == {"ok": True, "segments": []}      # 第二次重试成功
+    assert calls["n"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -461,3 +621,304 @@ def test_mixed_language_segments_use_cjk_detection():
     assert segs[0].lang == "zh"
     assert segs[1].lang != "zh", "英文句被误判为中文，会跳过翻译"
     assert segs[2].lang != "zh"
+
+
+# ---------------------------------------------------------------------------
+# 配额护栏（Groq 免费层按天限额，余量在响应头 x-ratelimit-*）
+# ---------------------------------------------------------------------------
+def _install_raw_client(monkeypatch, headers_seq, result=None):
+    """假 client：走真实 SDK 的 with_raw_response 路径（头里能读到限速信息）。
+
+    返回 (calls, 构造参数列表)。headers_seq 逐次取（最后一次之后一直沿用末项）。
+    """
+    import types
+
+    result = result or _verbose_json("en", [{"start": 0, "end": 1, "text": "ok"}])
+    calls: list[dict] = []
+
+    def raw_create(**kwargs):
+        calls.append(kwargs)
+        headers = headers_seq[min(len(calls) - 1, len(headers_seq) - 1)]
+        return types.SimpleNamespace(headers=headers, parse=lambda: result)
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.audio = types.SimpleNamespace(transcriptions=types.SimpleNamespace(
+                with_raw_response=types.SimpleNamespace(create=raw_create)))
+
+    monkeypatch.setattr("meeting_bot.asr.openai.OpenAI", FakeOpenAI)
+    return calls
+
+
+def _quota_headers(remaining: int, limit: int = 100, reset: str = "24h0m0s") -> dict:
+    return {"x-ratelimit-remaining-requests": str(remaining),
+            "x-ratelimit-limit-requests": str(limit),
+            "x-ratelimit-reset-requests": reset}
+
+
+def test_cloud_quota_reads_headers_and_warns_once(monkeypatch):
+    """余量低于阈值 → 提示**一次**（状态栏），不逐句刷屏；连续调用不再重复提示。"""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    seq = [_quota_headers(8), _quota_headers(7), _quota_headers(6)]
+    _install_raw_client(monkeypatch, seq)
+    notices: list[str] = []
+    engine = CloudASREngine(_cloud_settings(groq_quota_warn=10), on_notice=notices.append)
+
+    for _ in range(3):
+        engine.transcribe(np.zeros(16000, dtype=np.float32))
+
+    assert engine.remaining_requests == 6
+    assert engine.request_limit == 100
+    assert len(notices) == 1, notices
+    assert "仅剩 8 次" in notices[0] and "100" in notices[0]
+    assert engine._quota_exhausted is False
+
+
+def test_cloud_quota_no_warning_when_plenty(monkeypatch):
+    """余量充足（> 阈值）→ 不打扰用户；阈值填 0 等于关掉提示。"""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    _install_raw_client(monkeypatch, [_quota_headers(80)])
+    notices: list[str] = []
+    engine = CloudASREngine(_cloud_settings(groq_quota_warn=10), on_notice=notices.append)
+    engine.transcribe(np.zeros(16000, dtype=np.float32))
+    assert notices == []
+    assert engine.remaining_requests == 80
+
+    _install_raw_client(monkeypatch, [_quota_headers(1)])
+    notices.clear()
+    engine = CloudASREngine(_cloud_settings(groq_quota_warn=0), on_notice=notices.append)
+    engine.transcribe(np.zeros(16000, dtype=np.float32))
+    assert notices == [], "GROQ_QUOTA_WARN=0 应当等于关掉提示"
+
+
+def test_cloud_quota_exhausted_skips_further_requests(monkeypatch):
+    """余量读到 0 → 下一批直接报错（不再白跑 3 次请求 + 3 秒退避），由调用方走回退。"""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setattr("meeting_bot.asr.time.sleep", lambda s: None)
+    calls = _install_raw_client(monkeypatch, [_quota_headers(0)])
+    engine = CloudASREngine(_cloud_settings())
+
+    segs = engine.transcribe(np.zeros(16000, dtype=np.float32))
+    assert [s.text for s in segs] == ["ok"]        # 这一批本身识别成功了
+    assert engine._quota_exhausted is True
+    assert len(calls) == 1
+
+    with pytest.raises(CloudASRError, match="额度已用尽"):
+        engine.transcribe(np.zeros(16000, dtype=np.float32))
+    assert len(calls) == 1, "额度用尽后不得再发请求"
+
+
+def test_cloud_429_with_zero_remaining_marks_exhausted(monkeypatch):
+    """429 响应头里的 remaining=0 也要认：本次就不重试了（省 2 次请求 + 3s 退避）。"""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setattr("meeting_bot.asr.time.sleep", lambda s: None)
+    resp = httpx.Response(429, headers=_quota_headers(0),
+                          request=httpx.Request("POST", _GROQ_URL))
+    err = openai.APIStatusError("rate limit", response=resp, body=None)
+    tr = FakeTranscriptions(error=err)
+    _install_fake_openai(monkeypatch, tr)
+    engine = CloudASREngine(_cloud_settings())
+
+    with pytest.raises(CloudASRError, match="额度已用尽"):
+        engine.transcribe(np.zeros(16000, dtype=np.float32))
+    assert len(tr.calls) == 1, "头里已说 remaining=0，再重试 2 次只是白等 3 秒"
+    assert engine._quota_exhausted is True
+    assert engine.remaining_requests == 0
+    with pytest.raises(CloudASRError, match="额度已用尽"):
+        engine.transcribe(np.zeros(16000, dtype=np.float32))
+    assert len(tr.calls) == 1, "下一批不得再发请求"
+
+
+def test_cloud_429_without_quota_headers_still_retries(monkeypatch):
+    """429 但头里读不到 remaining（服务端没给/假 client）→ 保持老行为：照旧重试 3 次。"""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setattr("meeting_bot.asr.time.sleep", lambda s: None)
+    tr = FakeTranscriptions(error=_status_error(429))
+    _install_fake_openai(monkeypatch, tr)
+    with pytest.raises(CloudASRError):
+        CloudASREngine(_cloud_settings()).transcribe(np.zeros(16000, dtype=np.float32))
+    assert len(tr.calls) == 3
+
+
+def test_cloud_quota_re_enables_after_reset_time(monkeypatch):
+    """额度窗口可能是短的（实测 reset 头有 14m24s 这种）：到点要清位重试，不能永久判死。"""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setattr("meeting_bot.asr.time.sleep", lambda s: None)
+    calls = _install_raw_client(monkeypatch, [
+        _quota_headers(0, reset="7.66s"),      # 第一次：余量 0，7.66 秒后重置
+        _quota_headers(50, reset="23h59m59s"),  # 重置后：又有额度
+    ])
+    engine = CloudASREngine(_cloud_settings())
+    engine.transcribe(np.zeros(16000, dtype=np.float32))    # 这一批成功，但余量归零
+    assert engine._quota_exhausted is True
+    assert engine._quota_reset_at is not None
+
+    with pytest.raises(CloudASRError, match="额度已用尽"):
+        engine.transcribe(np.zeros(16000, dtype=np.float32))
+    assert len(calls) == 1
+
+    engine._quota_reset_at = time.monotonic() - 1          # 把时钟拨到重置之后（不真等 7.66 秒）
+    segs = engine.transcribe(np.zeros(16000, dtype=np.float32))
+    assert [s.text for s in segs] == ["ok"]
+    assert len(calls) == 2 and engine._quota_exhausted is False
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("7.66s", 7.66),
+    ("14m24s", 14 * 60 + 24),
+    ("24h0m0s", 24 * 3600),
+    ("1h2m3s", 3600 + 120 + 3),
+    ("", None), (None, None), ("问号", None), ("0s", None),
+])
+def test_parse_reset_seconds(text, expected):
+    """解析 x-ratelimit-reset-requests（Groq 的几种写法）；怪值 → None（不崩）。"""
+    from meeting_bot.asr import _parse_reset_seconds
+    got = _parse_reset_seconds(text)
+    if expected is None:
+        assert got is None
+    else:
+        assert got == pytest.approx(expected)
+
+
+def test_cloud_quota_headers_missing_is_harmless(monkeypatch):
+    """响应头里没有限速字段（假 client / 服务端没给）→ 当未知，不影响识别。"""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    _install_raw_client(monkeypatch, [{}])
+    engine = CloudASREngine(_cloud_settings())
+    segs = engine.transcribe(np.zeros(16000, dtype=np.float32))
+    assert [s.text for s in segs] == ["ok"]
+    assert engine.remaining_requests is None
+    assert engine._quota_exhausted is False
+
+
+# ---------------------------------------------------------------------------
+# SenseVoice 本地引擎（sherpa-onnx，中英日韩粤，无配额）+ 子进程参数
+# ---------------------------------------------------------------------------
+import dataclasses as _dc
+
+
+def test_sense_voice_engine_missing_model_raises(tmp_path):
+    """模型文件不在 → 构造就报 ASREngineError（回退链能据此跳过它）。"""
+    from meeting_bot.asr import SenseVoiceEngine
+    s = _dc.replace(_settings(), sense_voice_model_dir=str(tmp_path / "nope"))
+    with pytest.raises(ASREngineError, match="SenseVoice 模型缺失"):
+        SenseVoiceEngine(s)
+
+
+def test_sense_voice_engine_available_after_download(tmp_path):
+    from meeting_bot.asr import sense_voice_available
+    s = _dc.replace(_settings(), sense_voice_model_dir=str(tmp_path))
+    assert sense_voice_available(s) is False
+    (tmp_path / "model.int8.onnx").write_bytes(b"x")
+    assert sense_voice_available(s) is False, "还缺 tokens.txt"
+    (tmp_path / "tokens.txt").write_text("a\n", encoding="utf-8")
+    assert sense_voice_available(s) is True
+
+
+def test_sense_voice_engine_talks_to_worker(tmp_path):
+    """SenseVoiceEngine 复用同一套子进程协议（spawn 无参可调用）。"""
+    import subprocess as _sp
+
+    from meeting_bot.asr import SenseVoiceEngine
+
+    (tmp_path / "model.int8.onnx").write_bytes(b"x")
+    (tmp_path / "tokens.txt").write_text("a\n", encoding="utf-8")
+    script = tmp_path / "fake_asr_worker.py"
+    script.write_text(_FAKE_WORKER, encoding="utf-8")
+    spawns: list[int] = []
+
+    def spawn():
+        spawns.append(1)
+        return _sp.Popen([sys.executable, str(script)], stdin=_sp.PIPE,
+                         stdout=_sp.PIPE, stderr=_sp.DEVNULL, text=True,
+                         encoding="utf-8", bufsize=1)
+
+    engine = SenseVoiceEngine(_dc.replace(_settings(), sense_voice_model_dir=str(tmp_path)),
+                              spawn=spawn)
+    try:
+        segs = engine.transcribe(np.zeros(800, dtype=np.float32))
+        assert [s.text for s in segs] == ["n=800"]
+        assert len(spawns) == 1
+    finally:
+        engine.close()
+    assert engine._proc is None
+
+
+def test_spawn_worker_passes_engine_args(monkeypatch):
+    """_spawn_asr_worker 把 --engine/模型参数原样传给 python -m meeting_bot.asr_worker。"""
+    import subprocess as _sp
+
+    from meeting_bot.asr import _spawn_asr_worker
+
+    captured: dict = {}
+
+    class _Popen:
+        pid = 4242
+
+        def __init__(self, cmd, **kw):
+            captured["cmd"] = cmd
+            captured["kw"] = kw
+
+    monkeypatch.setattr("meeting_bot.asr.subprocess.Popen", _Popen)
+    monkeypatch.setattr("meeting_bot.asr._worker_stderr_target",
+                        lambda: _sp.DEVNULL)
+    _spawn_asr_worker("--engine", "sensevoice", "--sense-voice-dir", "D:/m",
+                      "--threads", "4", "--language", "auto")
+    cmd = captured["cmd"]
+    assert cmd[:3] == [sys.executable, "-m", "meeting_bot.asr_worker"]
+    assert cmd[3:] == ["--engine", "sensevoice", "--sense-voice-dir", "D:/m",
+                       "--threads", "4", "--language", "auto"]
+
+
+# ---------------------------------------------------------------------------
+# SenseVoice 语种标签归一化（中文句必须拿到 zh，否则每句多打一次翻译）
+# ---------------------------------------------------------------------------
+def test_worker_sense_voice_adapter_normalizes_lang():
+    import types as _t
+
+    from meeting_bot.asr_worker import _normalize_lang_tag, _SenseVoiceAdapter
+
+    assert _normalize_lang_tag("<|zh|>") == "zh"
+    assert _normalize_lang_tag("<|en|>") == "en"
+    assert _normalize_lang_tag("<|yue|>") == "yue"
+    assert _normalize_lang_tag("Chinese") == "zh"
+    assert _normalize_lang_tag("") == ""
+    assert _normalize_lang_tag("<|NEUTRAL|>") == ""       # 非语种标签
+    assert _normalize_lang_tag(None) == ""
+
+    class _Res:
+        def __init__(self, text, lang):
+            self.text, self.lang = text, lang
+
+    class _Stream:
+        def __init__(self, text, lang):
+            self.result = _Res(text, lang)
+
+        def accept_waveform(self, rate, audio):
+            self.accepted = (rate, len(audio))
+
+    class _Rec:
+        def __init__(self, text, lang):
+            self._text, self._lang = text, lang
+            self._s = None
+
+        def create_stream(self):
+            self._s = _Stream(self._text, self._lang)
+            return self._s
+
+        def decode_stream(self, s):
+            pass
+
+    segs, info = _SenseVoiceAdapter(_Rec("好的", "<|zh|>")).transcribe(
+        np.zeros(1600, dtype=np.float32))
+    assert info.language == "zh"                      # <|zh|> → zh
+    assert segs[0].text == "好的" and abs(segs[0].end - 0.1) < 1e-6
+
+    # 标签缺失（或非语种标签）→ 按中文占比兜底判 zh
+    _, info2 = _SenseVoiceAdapter(_Rec("今天开会讨论产品", "")).transcribe(
+        np.zeros(1600, dtype=np.float32))
+    assert info2.language == "zh"
+    # 纯英文又没标签 → 未知（交给翻译，绝不乱标 zh）
+    _, info3 = _SenseVoiceAdapter(_Rec("hello everyone", "")).transcribe(
+        np.zeros(1600, dtype=np.float32))
+    assert info3.language == ""

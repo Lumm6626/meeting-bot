@@ -10,7 +10,11 @@ models/
 # 临时调试产物
 _*.log
 _*.txt
+_*.wav
 .pw_probe*
+
+# 运行日志（logs/meeting-YYYYMMDD.log；含崩溃栈，给排查用，不入库）
+logs/
 
 # 本地缓存目录（模型/pip 缓存，不提交）
 cache/

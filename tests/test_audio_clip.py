@@ -1,13 +1,17 @@
 # -*- coding: utf-8 -*-
-"""试听切片：挑窗口 / 切 wav / 边界容错（不依赖 Qt 播放器、不跑模型）。"""
+"""试听切片：挑窗口 / 读进内存 / 点击即播（不依赖 Qt、不碰真声卡、不跑模型）。"""
 import math
 import struct
+import sys
+import time
+import types
 import wave
 
+import numpy as np
 import pytest
 
-from meeting_bot.audio_clip import (CLIP_MAX_SECONDS, Clip, ClipPlayer, pick_window,
-                                    write_clip)
+from meeting_bot.audio_clip import (CLIP_MAX_SECONDS, Clip, ClipPlayer, PcmClip,
+                                    pick_window, read_pcm)
 
 
 def _write_wav(path, seconds: float = 10.0, rate: int = 16000, channels: int = 1):
@@ -70,57 +74,181 @@ def test_pick_window_handles_unsorted_and_overlapping_spans():
 
 
 # ---------------------------------------------------------------------------
-# write_clip：真写 wav
+# read_pcm：读进内存（不写临时文件）
 # ---------------------------------------------------------------------------
 
-def test_write_clip_extracts_requested_seconds(tmp_path):
+def test_read_pcm_extracts_requested_seconds(tmp_path):
     src = _write_wav(tmp_path / "meeting.wav", seconds=10.0)
-    out = write_clip(src, Clip(start=4.0, end=6.0), tmp_path / "clip.wav")
-    assert out is not None and out.is_file()
-    total, rate = _frames(out)
-    assert rate == 16000
-    assert total == pytest.approx(2.0 * rate, abs=2)      # 2 秒
+    pcm = read_pcm(src, Clip(start=4.0, end=6.0))
+    assert isinstance(pcm, PcmClip)
+    assert pcm.rate == 16000 and pcm.channels == 1
+    assert pcm.seconds == pytest.approx(2.0, abs=0.01)      # 2 秒
+    assert len(pcm.data) == pytest.approx(2.0 * 16000 * 2, abs=32)
 
 
-def test_write_clip_clamps_to_file_end(tmp_path):
+def test_read_pcm_clamps_to_file_end(tmp_path):
     """切片越界（用户标记的时间戳比文件长）→ 截到文件尾，不抛异常。"""
     src = _write_wav(tmp_path / "meeting.wav", seconds=3.0)
-    out = write_clip(src, Clip(start=2.0, end=999.0), tmp_path / "clip.wav")
-    assert out is not None
-    total, rate = _frames(out)
-    assert total == pytest.approx(1.0 * rate, abs=2)
+    pcm = read_pcm(src, Clip(start=2.0, end=999.0))
+    assert pcm is not None
+    assert pcm.seconds == pytest.approx(1.0, abs=0.01)
 
 
-def test_write_clip_rejects_missing_or_short_file(tmp_path):
-    assert write_clip(tmp_path / "nope.wav", Clip(0.0, 1.0), tmp_path / "c.wav") is None
+def test_read_pcm_rejects_missing_or_short_file(tmp_path):
+    assert read_pcm(tmp_path / "nope.wav", Clip(0.0, 1.0)) is None
     src = _write_wav(tmp_path / "meeting.wav", seconds=2.0)
-    assert write_clip(src, Clip(start=1.9, end=5.0), tmp_path / "c.wav") is not None
+    assert read_pcm(src, Clip(start=1.9, end=5.0)) is not None
     # 完全落在文件外（start 超过总长）→ None
-    assert write_clip(src, Clip(start=50.0, end=51.0), tmp_path / "c2.wav") is None
+    assert read_pcm(src, Clip(start=50.0, end=51.0)) is None
 
 
-def test_write_clip_preserves_channels(tmp_path):
-    """双声道录音也要按原样切（声道数写错会让声音变调）。"""
+def test_read_pcm_preserves_channels(tmp_path):
+    """双声道录音也要按原样读（声道数搞错会让声音变调）。"""
     src = _write_wav(tmp_path / "stereo.wav", seconds=4.0, channels=2)
-    out = write_clip(src, Clip(1.0, 2.0), tmp_path / "clip.wav")
-    with wave.open(str(out), "rb") as w:
-        assert w.getnchannels() == 2
+    pcm = read_pcm(src, Clip(1.0, 2.0))
+    assert pcm is not None and pcm.channels == 2
+    assert pcm.seconds == pytest.approx(1.0, abs=0.01)
 
 
-def test_write_clip_rejects_non_pcm_wav(tmp_path):
-    """不是 16bit PCM（比如浮点 wav）就明确拒绝，返回 None 让界面提示。"""
+def test_read_pcm_rejects_non_pcm_wav(tmp_path):
+    """不是 16bit PCM（比如浮点 wav）就明确拒绝，返回 None 让界面别显示按钮。"""
     bad = tmp_path / "float.wav"
     bad.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
-    assert write_clip(bad, Clip(0.0, 1.0), tmp_path / "c.wav") is None
+    assert read_pcm(bad, Clip(0.0, 1.0)) is None
+
+
+def test_read_pcm_writes_no_file(tmp_path):
+    """切片只在内存里：不写临时文件（上一版会在磁盘上堆 .audition-*.wav）。"""
+    src = _write_wav(tmp_path / "meeting.wav", seconds=5.0)
+    before = {p.name for p in tmp_path.iterdir()}
+    assert read_pcm(src, Clip(1.0, 3.0)) is not None
+    assert {p.name for p in tmp_path.iterdir()} == before
 
 
 # ---------------------------------------------------------------------------
-# ClipPlayer：无 Qt 事件循环时也不能崩
+# ClipPlayer：预载 + 点击即播（用假 soundcard，绝不碰真声卡）
 # ---------------------------------------------------------------------------
 
-def test_player_reports_error_instead_of_crashing(tmp_path):
-    """播放不存在的文件：返回 False + last_error，不抛异常（试听失败不能连累标注）。"""
+class _FakeSink:
+    """假的 soundcard 输出流：把收到的每一块记下来（float32 ndarray）。"""
+
+    def __init__(self, log):
+        self._log = log
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def play(self, data):
+        self._log.append(np.array(data, dtype=np.float32))
+
+
+def _fake_soundcard(monkeypatch, log):
+    class _Speaker:
+        def player(self, samplerate=None, channels=None, blocksize=None):
+            return _FakeSink(log)
+
+    fake = types.SimpleNamespace(default_speaker=lambda: _Speaker())
+    monkeypatch.setitem(sys.modules, "soundcard", fake)
+
+
+def _wait(predicate, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
+
+
+def _dc_pcm(level: int = 0x10, frames: int = 1600) -> PcmClip:
+    """造一段直流 PCM（level=0 即静音）：测试只关心「送出去的样本对不对」。"""
+    return PcmClip(data=struct.pack("<h", level) * frames, rate=16000)
+
+
+def test_player_plays_prepared_clip_and_reports_playing(monkeypatch):
+    """预载后点击：PCM 立刻从流里出去（不用开设备、不用解码、不用落盘）。"""
+    log = []
+    _fake_soundcard(monkeypatch, log)
     player = ClipPlayer()
-    assert player.play if callable(player.play) else False
+    player.prepare({"A": _dc_pcm(frames=1600)})          # 0.1 秒
     assert player.is_playing() is False
-    player.stop()                     # 未播放时 stop 也要安全
+    assert player.play("A") is True
+    assert player.is_playing() is True
+    assert _wait(lambda: not player.is_playing())        # 播完自己停
+    player.close()
+    sent = np.abs(np.concatenate(log))
+    assert sent.size >= 1600                             # 一整段都送出去了
+    assert sent.max() == pytest.approx(0x10 / 32768, rel=0.01)
+    assert (sent > 0).sum() >= 1600                      # 一个样本都没丢
+
+
+def test_player_keeps_stream_open_but_silent_while_idle(monkeypatch):
+    """没点击时不往设备里写东西：缓冲留空，点击那一刻数据才进得去（延迟 100ms→10ms）。
+
+    设备本身是开着的（线程活着），所以点击也不用等开设备。
+    """
+    log = []
+    _fake_soundcard(monkeypatch, log)
+    player = ClipPlayer()
+    player.prepare({"A": _dc_pcm()})
+    assert _wait(lambda: player.is_ready)                # 流已经开好
+    time.sleep(0.1)
+    assert log == []                                     # 空闲时一个采样都没写
+    player.play("A")
+    assert _wait(lambda: log)                            # 点击后立刻有数据出去
+    player.close()
+    assert not player.is_ready                           # 关掉就真把设备还回去
+
+
+def test_player_switches_clip_on_second_click(monkeypatch):
+    """一次只播一段：再点另一位就直接切过去（不用等上一段播完）。"""
+    log = []
+    _fake_soundcard(monkeypatch, log)
+    player = ClipPlayer()
+    player.prepare({"A": _dc_pcm(level=0x10, frames=8000),
+                    "B": _dc_pcm(level=0x20, frames=8000)})
+    player.play("A")
+    time.sleep(0.05)
+    player.play("B")
+    assert _wait(lambda: log and np.abs(np.concatenate(log)).max() >= 0x1F / 32768)
+    player.close()
+    played = np.abs(np.concatenate(log))
+    assert played.max() == pytest.approx(0x20 / 32768, rel=0.01)   # 最后播的是 B
+
+
+def test_player_reopens_stream_after_close(monkeypatch):
+    """流被关过（面板关了再开）再点：重开流并照常播，不能因为重开把这次点击丢掉。"""
+    log = []
+    _fake_soundcard(monkeypatch, log)
+    player = ClipPlayer()
+    player.prepare({"A": _dc_pcm(frames=1600)})
+    player.close()
+    log.clear()
+    assert player.play("A") is True
+    assert _wait(lambda: log and np.abs(np.concatenate(log)).max() >= 0x0F / 32768)
+    player.close()
+
+
+def test_player_reports_unknown_clip_instead_of_silence(monkeypatch):
+    """没载入的切片：返回 False + last_error（绝不静默失败——上一版点了没反应）。"""
+    log = []
+    _fake_soundcard(monkeypatch, log)
+    player = ClipPlayer()
+    assert player.play("SPEAKER_99") is False
+    assert player.last_error
+    assert player.is_playing() is False
+    player.stop()                        # 未播放时 stop 也要安全
+    player.close()
+
+
+def test_player_reports_missing_audio_backend(monkeypatch):
+    """soundcard 缺失 / 打不开：写 last_error 让界面提示，而不是崩掉或静默。"""
+    monkeypatch.setitem(sys.modules, "soundcard", None)
+    player = ClipPlayer()
+    player.prepare({"A": _dc_pcm(frames=160)})
+    assert _wait(lambda: bool(player.last_error))
+    assert "播放器" in player.last_error
+    player.close()

@@ -11,8 +11,12 @@ soundcard==0.4.3
 # 语音活动检测
 silero-vad==5.1.2
 onnxruntime==1.20.1
+# 本地 SenseVoice 识别引擎（ASR_PROVIDER=sensevoice / 回退；无配额、RTF≈0.12）
+sherpa-onnx==2.0.4
 # 翻译（OpenAI 兼容接口，连 OpenCode Go）
 openai==1.57.0
+# Deepgram adapter 直接用的 HTTP 客户端（openai 也会带它；显式声明以防上游变更）
+httpx>=0.23,<1
 # GUI
 PyQt6==6.7.1
 # 导出

@@ -12,10 +12,14 @@ def _clean_env(monkeypatch):
     """清空全部相关环境变量，避免宿主 shell 污染（修复 Task 2 deferred minor）。"""
     for var in ("OPENCODE_API_KEY", "OPENCODE_BASE_URL", "TRANSLATE_MODEL",
                 "MINUTES_MODEL", "WHISPER_MODEL", "HF_TOKEN", "OUTPUT_DIR",
-                "GROQ_API_KEY", "ASR_PROVIDER",
+                "GROQ_API_KEY", "ASR_PROVIDER", "ASR_FALLBACK",
+                "DEEPGRAM_API_KEY", "DEEPGRAM_ASR_MODEL", "DEEPGRAM_LANGUAGE",
+                "SENSEVOICE_MODEL_DIR", "SENSEVOICE_NUM_THREADS", "SENSEVOICE_LANGUAGE",
                 "ASR_BATCH_SECONDS", "ASR_BATCH_MAX_WAIT", "MINUTES_TEMPLATE",
                 "SUBTITLE_MODE", "DIARIZE_ENABLED", "SAVE_AUDIO", "OFFLINE_DIARIZE",
-                "VOICEPRINT_ENABLED", "VOICEPRINT_THRESHOLD", "CLOSE_TO_TRAY"):
+                "VOICEPRINT_ENABLED", "VOICEPRINT_THRESHOLD", "CLOSE_TO_TRAY",
+                "TRANSLATE_CONTEXT_SEGMENTS", "TRANSLATE_MODEL_FAST", "POLISH_ZH",
+                "AUTO_TERMS", "VAD_SILENCE_MS"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -507,13 +511,14 @@ def test_secrets_source_none(tmp_path, monkeypatch):
 
 
 def test_latency_tuning_defaults_and_overrides(tmp_path, monkeypatch):
-    """延迟调优项：默认 VAD 320ms / 上文 2 句 / 快速模型留空。"""
+    """延迟调优项：默认 VAD 480ms / 上文 1 句（省 token）/ 快速模型留空 / 中文润色默认关。"""
     _clean_env(monkeypatch)
     env = tmp_path / ".env"
     env.write_text("OPENCODE_API_KEY=sk-test123\n", encoding="utf-8")
     s = load_settings(env)
     assert s.vad_silence_ms == 480   # 中文长句更友好（可配）
-    assert s.translate_context_segments == 2
+    assert s.translate_context_segments == 1
+    assert s.polish_zh is False      # 中文润色每句一次额外请求 → 默认关（省 token）
     assert s.translate_model_fast == ""
 
     monkeypatch.delenv("VAD_SILENCE_MS", raising=False)
@@ -553,3 +558,53 @@ def test_background_after_stop_default_and_switch(tmp_path, monkeypatch):
     env.write_text("OPENCODE_API_KEY=sk-test123\nBACKGROUND_AFTER_STOP=false\n",
                    encoding="utf-8")
     assert load_settings(env).background_after_stop is False
+
+
+def test_deepgram_and_fallback_config(tmp_path, monkeypatch):
+    """Deepgram 字段 / ASR_FALLBACK / SenseVoice 字段读入与校验；deepgram key 进 SECRET_ITEMS。"""
+    from meeting_bot.config import ConfigError, SECRET_ITEMS
+    _clean_env(monkeypatch)
+    env = tmp_path / ".env"
+    env.write_text(
+        "OPENCODE_API_KEY=sk-test123\n"
+        "ASR_PROVIDER=deepgram\n"
+        "ASR_FALLBACK=groq,sensevoice\n"
+        "DEEPGRAM_API_KEY=dg_abc\n"
+        "DEEPGRAM_ASR_MODEL=nova-2\n"
+        "DEEPGRAM_LANGUAGE=zh\n"
+        "SENSEVOICE_MODEL_DIR=D:/models/sv\n"
+        "SENSEVOICE_NUM_THREADS=6\n"
+        "SENSEVOICE_LANGUAGE=zh\n",
+        encoding="utf-8")
+    s = load_settings(env)
+    assert s.asr_provider == "deepgram"
+    assert s.asr_fallback == "groq,sensevoice"
+    assert s.deepgram_api_key == "dg_abc"
+    assert s.deepgram_asr_model == "nova-2"
+    assert s.deepgram_language == "zh"
+    assert s.sense_voice_model_dir == "D:/models/sv"
+    assert s.sense_voice_num_threads == 6
+    assert s.sense_voice_language == "zh"
+    assert ("deepgram_api_key", "DEEPGRAM_API_KEY") in SECRET_ITEMS
+
+    # 默认值（重新清环境变量：load_dotenv 会把上一轮的 key 留进 os.environ）
+    _clean_env(monkeypatch)
+    env.write_text("OPENCODE_API_KEY=sk-test123\n", encoding="utf-8")
+    d = load_settings(env)
+    assert d.deepgram_asr_model == "nova-3" and d.deepgram_language == "en"
+    assert d.asr_fallback == "" and d.sense_voice_num_threads == 4
+    assert d.sense_voice_language == "auto"
+
+    # ASR_FALLBACK 里有非法 provider → 配置错误（早报错，不要跑起来才炸）
+    _clean_env(monkeypatch)
+    env.write_text("OPENCODE_API_KEY=sk-test123\nASR_FALLBACK=groq,bogus\n",
+                   encoding="utf-8")
+    with pytest.raises(ConfigError, match="ASR_FALLBACK"):
+        load_settings(env)
+
+    # 新 provider 名字都合法
+    for name in ("sensevoice", "deepgram"):
+        _clean_env(monkeypatch)
+        env.write_text(f"OPENCODE_API_KEY=sk-test123\nASR_PROVIDER={name}\n",
+                       encoding="utf-8")
+        assert load_settings(env).asr_provider == name
