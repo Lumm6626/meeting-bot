@@ -8,17 +8,23 @@
 - 示例发言（原文在前、译文在后）帮用户判断「这是谁的声音」；
 - **▶ 听一段**：直接从本场录音取 3~6 秒放给你听 —— 只靠文字猜到"谁在说"很容易
   标错，而标错人会把脏样本学进声纹库，之后一直认错；
-  面板一打开就把每位的切片读进内存、把输出流开好，点下去立刻出声（不写临时文件、
-  不走解码器，见 ``audio_clip`` 模块头）；
+  面板一打开就把每位的切片读进内存、把输出流开好，点下去立刻出声（主路不写
+  临时文件、不走解码器，见 ``audio_clip`` 模块头）；出不了声一定把原因写在
+  卡片上（不会再出现「点了没声音、界面还说已播完」）。
 - 保存 → 整场回填姓名，同时把该声纹向量学进声纹库（下次自动认人）。
 """
 from __future__ import annotations
+
+import logging
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
                              QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
-from .audio_clip import Clip, ClipPlayer, PcmClip, pick_window, read_pcm
+from .audio_clip import (SILENCE_RMS, Clip, ClipPlayer, PcmClip,
+                         candidate_windows, read_pcm)
+
+logger = logging.getLogger(__name__)
 
 
 def _fmt_clock(seconds: float) -> str:
@@ -65,6 +71,7 @@ class SpeakerLabelDialog(QDialog):
         self._player = player if player is not None else ClipPlayer()
         self._clip_pcm: dict[str, PcmClip] = {}
         self._clip_windows: dict[str, Clip] = {}
+        self._silent_labels: set[str] = set()
         self._load_clips(speakers)
         self._inputs: dict[str, QComboBox] = {}
         self._hints: dict[str, QLabel] = {}
@@ -113,13 +120,26 @@ class SpeakerLabelDialog(QDialog):
 
         self.save_btn.clicked.connect(self._on_save)
         self.skip_btn.clicked.connect(self.reject)
-        # 预载 + 开流：这一步花掉开设备的几百毫秒，用户此时还在看卡片
+        # 预载 + 后台开流：开设备要 0.3~0.5 秒，不能把面板打开卡在这里；
+        # 面板显示后再确认主路到底开没开起来（开不起来就写日志、改用备用路）
         try:
             self._player.prepare(self._clip_pcm)
         except Exception:            # 预载失败不该让面板打不开，点的时候再报错
             pass
+        if self._clip_pcm and callable(getattr(self._player, "ensure_ready", None)):
+            QTimer.singleShot(250, self._warm_up)
 
     # ------------------------------------------------------------------
+    def _warm_up(self) -> None:
+        """面板显示后确认主路输出流就绪（没就绪就切备用路 + 记日志）。"""
+        ensure = getattr(self._player, "ensure_ready", None)
+        if not callable(ensure):
+            return
+        try:
+            ensure(0.8)
+        except Exception as e:            # 自检失败不能影响标注流程
+            logger.error("试听输出流自检失败：%s", e)
+
     def _card(self, sp: dict) -> QFrame:
         card = QFrame()
         card.setStyleSheet(
@@ -187,22 +207,45 @@ class SpeakerLabelDialog(QDialog):
 
     # ------------------------------------------------------------------
     def _load_clips(self, speakers: list[dict]) -> None:
-        """把每位发言人的试听切片读进内存（面板打开时一次读完，点下去就不用再碰磁盘）。"""
+        """把每位发言人的试听切片读进内存（面板打开时一次读完，点下去就不用再碰磁盘）。
+
+        先看响度再决定给不给按钮：最响的 100ms 窗都低于 ``SILENCE_RMS`` 的窗口放出来一定
+        是安静（用户会以为「播放器坏了」），换下一个候选；一个都不够响就把这位记进
+        ``_silent_labels``，卡片上直接写「这段录音几乎没有声音」。
+        """
         if not self._clip_source:
             return
         for sp in speakers:
             label = str(sp.get("label", ""))
-            window = pick_window(sp.get("clips") or [])
-            if not label or window is None:
+            windows = candidate_windows(sp.get("clips") or [])
+            if not label or not windows:
                 continue
-            pcm = read_pcm(self._clip_source, window)
-            if pcm is not None:
-                self._clip_pcm[label] = pcm
-                self._clip_windows[label] = window
+            best = 0.0
+            readable = False
+            for window in windows:
+                pcm = read_pcm(self._clip_source, window)
+                if pcm is None:
+                    continue
+                readable = True
+                loudness = pcm.loudness
+                best = max(best, loudness)
+                if loudness >= SILENCE_RMS:
+                    self._clip_pcm[label] = pcm
+                    self._clip_windows[label] = window
+                    break
+            if label not in self._clip_pcm and readable:
+                self._silent_labels.add(label)
+                logger.warning("试听切片几乎没声音，不给播放按钮：%s（最响 %.4f，%d 个候选）",
+                               label, best, len(windows))
 
     def _add_audition(self, sp: dict, lay: QVBoxLayout, label: str) -> None:
         """给一张卡加「▶ 听一段」：从本场录音取一段该说话人的语音放出来。"""
         if label not in self._clip_pcm:
+            if label in self._silent_labels:
+                warn = QLabel("⚠ 这位的录音几乎没有声音（可能录音设备选错了），无法试听")
+                warn.setWordWrap(True)
+                warn.setStyleSheet("color: #E0A458; font-size: 8.5pt;")
+                lay.addWidget(warn)
             return                          # 没录音 / 读不出来：不显示按钮（别给假希望）
         window = self._clip_windows[label]
         row = QHBoxLayout()
@@ -212,6 +255,7 @@ class SpeakerLabelDialog(QDialog):
             "border-radius: 6px; padding: 6px 12px; font-size: 9pt; }"
             "QPushButton:hover { background: #333A4D; }")
         hint = QLabel("")
+        hint.setWordWrap(True)
         hint.setStyleSheet("color: #8B93A7; font-size: 8.5pt;")
         row.addWidget(btn, 0)
         row.addWidget(hint, 1)
@@ -220,9 +264,18 @@ class SpeakerLabelDialog(QDialog):
 
         def _play() -> None:
             """播放这段：切片已在内存里，这里只换「当前播哪段」（一次只播一段）。"""
+            prev = self._playing_label
+            if prev and prev != label:        # 换人了：上一位的「正在播放…」收掉
+                old_hint = self._hints.get(prev)
+                if old_hint is not None and old_hint.text().startswith("正在播放"):
+                    old_hint.setText("")
             try:
                 if not self._player.play(label):
-                    hint.setText(getattr(self._player, "last_error", "") or "播放失败")
+                    reason = str(getattr(self._player, "last_error", "") or "")
+                    hint.setText(f"播放失败：{reason or '未知原因'}")
+                    self._playing_label = ""
+                    self._hint_timer.stop()
+                    logger.error("试听播放失败：%s（%s）", label, reason or "未知原因")
                     return
                 self._playing_label = label
                 hint.setText("正在播放…")
@@ -230,18 +283,50 @@ class SpeakerLabelDialog(QDialog):
                     self._hint_timer.start()
             except Exception as e:         # 试听失败不能连累整个标注流程
                 hint.setText(f"播放失败：{e}")
+                self._playing_label = ""
+                self._hint_timer.stop()
+                logger.error("试听播放异常：%s", e)
 
         btn.clicked.connect(_play)
 
     def _sync_hint(self) -> None:
-        """播完把提示收回来（否则「正在播放…」会一直挂着骗人）。"""
-        if self._player.is_playing():
+        """轮询播放状态：播完收起提示，播不成把原因写出来。
+
+        绝不能把「根本没播出去」显示成「已播完」——上一版就是这么骗人的：设备打不开/
+        流卡死时 ``play()`` 照样返回 True，界面照常走「正在播放…→已播完」，用户只
+        看到「点了没声音」。现在以播放器 ``poll()`` 的状态为准。
+        """
+        poll = getattr(self._player, "poll", None)
+        state = ""
+        poll_error = ""
+        if callable(poll):
+            try:
+                state = str(poll() or "")
+            except Exception as e:            # 状态查询自己炸了也得说，不能静默
+                logger.error("试听状态查询失败：%s", e)
+                state = "error"
+                poll_error = str(e)
+            if state == "playing":
+                return
+        elif self._player.is_playing():       # 替身播放器（没有 poll）走老路
             return
         self._hint_timer.stop()
-        hint = self._hints.get(self._playing_label)
-        if hint is not None and hint.text() == "正在播放…":
+        label, self._playing_label = self._playing_label, ""
+        hint = self._hints.get(label)
+        if hint is None or not hint.text().startswith("正在播放"):
+            return
+        reason = str(getattr(self._player, "last_error", "") or "") or poll_error
+        if state == "error":
+            hint.setText(f"播放失败：{reason or '未知原因'}")
+            logger.error("试听没播成：%s（%s）", label, reason or "未知原因")
+        elif state == "done":
             hint.setText("已播完，再点一次可重听")
-        self._playing_label = ""
+        elif callable(poll):
+            # 既没播完也没报错：播放被中断了（换人/关了流）—— 不能说成「已播完」
+            hint.setText("播放已中断，再点一次")
+            logger.warning("试听中断（状态=%s）：%s", state or "?", label)
+        else:                                 # 替身播放器（没有 poll）：老规矩
+            hint.setText("已播完，再点一次可重听")
 
     def cleanup(self) -> None:
         """停止播放并放掉音频设备（对话框关闭时调用；切片在内存里，没有临时文件要删）。"""

@@ -137,15 +137,26 @@ def _speaker(**kw):
     return base
 
 
-def _wav(tmp_path, seconds=12.0):
-    """写一段 16k 单声道静音 wav（切片只需要文件长度正确）。"""
+def _wav(tmp_path, seconds=12.0, loud=True):
+    """写一段 16k 单声道 wav。
+
+    ``loud=True`` 写正弦波（有声音，真能听）；``loud=False`` 写纯静音（模拟录错设备）。
+    """
+    import math
+    import struct
     import wave
     path = tmp_path / "meeting.wav"
+    frames = int(seconds * 16000)
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16000)
-        w.writeframes(b"\x00\x00" * int(seconds * 16000))
+        if loud:
+            data = b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 220 * i / 16000)))
+                            for i in range(frames))
+        else:
+            data = b"\x00\x00" * frames
+        w.writeframes(data)
     return path
 
 
@@ -192,7 +203,7 @@ def test_dialog_hides_audition_without_audio_or_clips(tmp_path):
 
 
 def test_dialog_cleanup_stops_and_closes_player(tmp_path):
-    """关闭面板：停止播放 + 放掉音频设备，且不在磁盘上留任何切片文件。"""
+    """关闭面板：停止播放 + 放掉音频设备（真播放器的临时 wav 清理见 test_audio_clip）。"""
     player = _FakePlayer()
     dlg = SpeakerLabelDialog([_speaker(clips=[(5.0, 8.0)])],
                              clip_source=str(_wav(tmp_path)), player=player)
@@ -201,7 +212,6 @@ def test_dialog_cleanup_stops_and_closes_player(tmp_path):
     dlg.cleanup()
     assert player.stopped >= 1
     assert player.closed >= 1
-    assert list(Path(tmp_path).glob(".audition-*")) == []
 
 
 def test_dialog_hint_resets_when_playback_ends(tmp_path):
@@ -226,3 +236,172 @@ def test_dialog_hides_audition_for_broken_audio(tmp_path):
     dlg = SpeakerLabelDialog([_speaker(clips=[(1.0, 4.0)])],
                              clip_source=str(broken), player=_FakePlayer())
     assert _play_button(dlg) == []
+
+
+def test_dialog_warns_instead_of_button_when_clip_is_silent(tmp_path):
+    """整段录音静音（录错设备）：不给「点了肯定没声音」的按钮，直接写明原因。"""
+    from PyQt6.QtWidgets import QLabel
+
+    dlg = SpeakerLabelDialog([_speaker(clips=[(1.0, 4.0)])],
+                             clip_source=str(_wav(tmp_path, loud=False)),
+                             player=_FakePlayer())
+    assert _play_button(dlg) == []
+    assert any("几乎没有声音" in w.text() for w in dlg.findChildren(QLabel))
+
+
+def test_dialog_skips_silent_window_for_a_loud_one(tmp_path):
+    """最长的那段恰好落在静音区 → 换下一个候选窗口，别把静音当声音放。"""
+    import math
+    import struct
+    import wave
+
+    # 0~6 秒静音（最长窗口，但没声音），7.5~10.5 秒有声音（间隔 >1 秒，不会被拼成同一段）
+    path = tmp_path / "half.wav"
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * (7 * 16000))
+        w.writeframes(b"".join(
+            struct.pack("<h", int(8000 * math.sin(2 * math.pi * 220 * i / 16000)))
+            for i in range(4 * 16000)))
+    player = _FakePlayer()
+    dlg = SpeakerLabelDialog([_speaker(clips=[(0.0, 6.0), (7.5, 10.5)])],
+                             clip_source=str(path), player=player)
+    buttons = _play_button(dlg)
+    assert len(buttons) == 1
+    assert "00:07" in buttons[0].text()             # 挑的是有声音的那一段（7.5~10.5 秒）
+
+
+def test_dialog_reports_play_failure_reason(tmp_path):
+    """播放器报错（设备打不开）：卡片上写明原因，不是默默无声。"""
+    from PyQt6.QtWidgets import QLabel
+
+    class _BrokenPlayer(_FakePlayer):
+        def play(self, key):
+            self.last_error = "播放器打不开（没有可用扬声器？）：Error 0x8889000A"
+            return False
+
+    dlg = SpeakerLabelDialog([_speaker(clips=[(5.0, 8.0)])],
+                             clip_source=str(_wav(tmp_path)), player=_BrokenPlayer())
+    _play_button(dlg)[0].click()
+    texts = [w.text() for w in dlg.findChildren(QLabel)]
+    assert any("播放失败" in t and "Error 0x8889000A" in t for t in texts)
+
+
+def test_dialog_never_says_done_when_nothing_was_played(tmp_path):
+    """核心回归：一个采样都没播出去，绝不能显示「已播完」（上一版就是这么骗人的）。"""
+    from PyQt6.QtWidgets import QLabel
+
+    class _DeadPlayer(_FakePlayer):
+        def play(self, key):
+            self.played.append(str(key))
+            self.last_error = "输出流卡住了（设备开着却不消费数据）"
+            return True
+
+        def poll(self):
+            return "error"
+
+    dlg = SpeakerLabelDialog([_speaker(clips=[(5.0, 8.0)])],
+                             clip_source=str(_wav(tmp_path)), player=_DeadPlayer())
+    _play_button(dlg)[0].click()
+    dlg._sync_hint()
+    texts = [w.text() for w in dlg.findChildren(QLabel)]
+    assert not any("已播完" in t for t in texts)
+    assert any("播放失败" in t and "卡住" in t for t in texts)
+
+
+def test_dialog_keeps_playing_hint_while_poll_says_playing(tmp_path):
+    """poll() 说还在播 → 提示不能提前收回去。"""
+    from PyQt6.QtWidgets import QLabel
+
+    class _SlowPlayer(_FakePlayer):
+        def poll(self):
+            return "playing"
+
+    dlg = SpeakerLabelDialog([_speaker(clips=[(5.0, 8.0)])],
+                             clip_source=str(_wav(tmp_path)), player=_SlowPlayer())
+    _play_button(dlg)[0].click()
+    dlg._sync_hint()
+    assert any("正在播放" in w.text() for w in dlg.findChildren(QLabel))
+
+
+def test_dialog_says_done_only_when_poll_says_done(tmp_path):
+    """poll() 说 done 才算播完；替身没 poll 时（老接口）才看 is_playing。"""
+    from PyQt6.QtWidgets import QLabel
+
+    class _DonePlayer(_FakePlayer):
+        def poll(self):
+            return "done"
+
+    dlg = SpeakerLabelDialog([_speaker(clips=[(5.0, 8.0)])],
+                             clip_source=str(_wav(tmp_path)), player=_DonePlayer())
+    _play_button(dlg)[0].click()
+    dlg._sync_hint()
+    assert any("已播完" in w.text() for w in dlg.findChildren(QLabel))
+
+
+def test_dialog_says_interrupted_instead_of_done_when_playback_stops_early(tmp_path):
+    """poll() 既没报错也没播完（idle）= 播放被中断 → 不能说「已播完」（那还是在骗人）。"""
+    from PyQt6.QtWidgets import QLabel
+
+    class _IdlePlayer(_FakePlayer):
+        def poll(self):
+            return "idle"
+
+    dlg = SpeakerLabelDialog([_speaker(clips=[(5.0, 8.0)])],
+                             clip_source=str(_wav(tmp_path)), player=_IdlePlayer())
+    _play_button(dlg)[0].click()
+    dlg._sync_hint()
+    texts = [w.text() for w in dlg.findChildren(QLabel)]
+    assert not any("已播完" in t for t in texts)
+    assert any("中断" in t for t in texts)
+
+
+def test_dialog_clears_previous_speaker_hint_when_switching(tmp_path):
+    """A 正在播时点 B：A 的「正在播放…」要收掉，不能永远挂着。"""
+    from PyQt6.QtWidgets import QLabel
+
+    class _PollingPlayer(_FakePlayer):
+        def poll(self):
+            return "playing"
+
+    player = _PollingPlayer()
+    dlg = SpeakerLabelDialog([_speaker(clips=[(5.0, 8.0)]),
+                              _speaker(label="SPEAKER_01", clips=[(8.5, 11.5)])],
+                             clip_source=str(_wav(tmp_path)), player=player)
+    buttons = _play_button(dlg)
+    buttons[0].click()
+    assert sum(1 for w in dlg.findChildren(QLabel) if "正在播放" in w.text()) == 1
+    buttons[1].click()
+    assert sum(1 for w in dlg.findChildren(QLabel) if "正在播放" in w.text()) == 1
+
+
+def test_dialog_failure_text_lands_on_the_clicked_speaker_only(tmp_path):
+    """A 正在播时点 B 且 B 播不成：错误只能写在 B 的卡片上，A 的提示要被收掉。"""
+    from PyQt6.QtWidgets import QLabel
+
+    class _PickPlayer(_FakePlayer):
+        def play(self, key):
+            if key == "SPEAKER_01":
+                self.last_error = "输出流卡住了（设备开着却不消费数据）"
+                return False
+            self.played.append(str(key))
+            self.playing = True
+            return True
+
+        def poll(self):
+            return "playing"
+
+    player = _PickPlayer()
+    dlg = SpeakerLabelDialog([_speaker(clips=[(5.0, 8.0)]),
+                              _speaker(label="SPEAKER_01", clips=[(8.5, 11.5)])],
+                             clip_source=str(_wav(tmp_path)), player=player)
+    buttons = _play_button(dlg)
+    buttons[0].click()
+    assert "正在播放" in dlg._hints["SPEAKER_00"].text()
+    buttons[1].click()
+    assert not dlg._hints["SPEAKER_00"].text().startswith("正在播放")   # A 的挂起提示收掉
+    assert "播放失败" in dlg._hints["SPEAKER_01"].text()
+    assert "卡住" in dlg._hints["SPEAKER_01"].text()
+    assert sum(1 for w in dlg.findChildren(QLabel) if "卡住" in w.text()) == 1

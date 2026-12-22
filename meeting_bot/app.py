@@ -2227,14 +2227,19 @@ class MainWindow(QMainWindow):
                 # 试听用：这个人说过的所有语句区间（面板自己挑最长的一段）
                 "clips": [(seg.start, seg.end) for seg in segs],
             })
+        audio = self._session_audio_path()
+        logger.info("复核发言人面板：%d 位发言人，试听源=%s",
+                    len(data), audio or "（无录音，不显示试听）")
         dlg = SpeakerLabelDialog(data, parent=self,
                                  known_names=self._voiceprints.people(),
-                                 clip_source=self._session_audio_path() or None,
+                                 clip_source=audio or None,
                                  player=self._clip_player)
         try:
             accepted = dlg.exec()
         finally:
             self._clip_player.close()     # 面板关了就把音频设备还回去
+            logger.info("复核发言人面板已关闭（试听后端=%s）",
+                        getattr(self._clip_player, "backend", "") or "-")
         if accepted:
             self._apply_label_names(dlg.names)
 
