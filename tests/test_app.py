@@ -11,6 +11,7 @@
 全程离屏 + 假对象：不构造真 Recorder、不启动采集/识别/翻译、不发任何网络请求。
 """
 import dataclasses
+import json
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")   # 必须在 import PyQt6 之前
@@ -2582,3 +2583,148 @@ def test_finished_hints_pending_speakers_only_in_tray(win, qapp, dialogs, monkey
     assert "还有 1 位发言人没确认" in win.status.text()
     assert any("没确认" in msg for _t, msg in tray.messages), tray.messages
     assert [d for d in dialogs[0] if d[0] in ("info", "crit")] == []
+
+
+# ---------------------------------------------------------------------------
+# 复核发言人：可挑任意历史会议（不只最近一场）
+# ---------------------------------------------------------------------------
+
+def _write_history_meeting(tmp_path, name: str, title: str, *, speakers=("SPEAKER_00",),
+                           names: dict | None = None, wav: bool = True,
+                           mtime: float | None = None,
+                           with_speakers: bool = True) -> tuple[Path, Path | None]:
+    """在 <output_dir>/.recording 下造一场仿真历史会议（日志 + 可选 wav）。"""
+    d = tmp_path / "会议记录" / ".recording"
+    d.mkdir(parents=True, exist_ok=True)
+    journal = d / f"rec_{name}.jsonl"
+    lines = [json.dumps({"t": "header", "title": title, "started_at": "2026-12-01T10:00:00"})]
+    seq = 0
+    for i, label in enumerate(speakers):
+        for k in range(2):
+            seq += 1
+            rec = {"t": "add", "seq": seq, "start": i * 10.0 + k * 2.0,
+                   "end": i * 10.0 + k * 2.0 + 1.5, "text": f"line {seq}", "lang": "en"}
+            if with_speakers:
+                rec["speaker"] = label
+            lines.append(json.dumps(rec))
+    for label, name in (names or {}).items():
+        lines.append(json.dumps({"t": "speaker", "label": label, "name": name}))
+    lines.append(json.dumps({"t": "footer"}))
+    journal.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    wav_path = None
+    if wav:
+        wav_path = journal.with_suffix(".wav")
+        wav_path.write_bytes(b"RIFF" + b"\x00" * 40)
+    if mtime is not None:
+        os.utime(journal, (mtime, mtime))
+        if wav_path is not None:
+            os.utime(wav_path, (mtime, mtime))
+    return journal, wav_path
+
+
+def _current_session(win, *, title="刚录完的会议", labels=("SPEAKER_00", "SPEAKER_01")):
+    store = TranscriptStore()
+    for i, label in enumerate(labels):
+        seg = store.add(i * 5.0, i * 5.0 + 3.0, f"text {i}", lang="en")
+        store.update(seg.seq, speaker=label)
+    win._last_session = {"store": store, "title": title, "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+    return store
+
+
+def test_label_meeting_picker_offers_current_and_every_history(win, tmp_path, monkeypatch):
+    """「复核发言人」要能选任意历史会议：当前场次排最前，后面列出全部历史场次。"""
+    win.settings = dataclasses.replace(win.settings, output_dir=tmp_path / "会议记录")
+    _current_session(win, title="今天的会")
+    old_a, _ = _write_history_meeting(tmp_path, "20261201_100000", "上周的会",
+                                      names={"SPEAKER_00": "张总"},
+                                      mtime=time.time() - 7200)
+    old_b, _ = _write_history_meeting(tmp_path, "20261120_090000", "上月的会",
+                                      with_speakers=False,
+                                      mtime=time.time() - 86400)
+
+    seen = {}
+
+    def fake_get_item(parent, title, label, items, current=0, editable=False, *a, **k):
+        seen["items"] = list(items)
+        seen["current"] = current
+        seen["title"] = title
+        return items[1], True            # 选第二行 = 第一场历史（上周的会）
+
+    monkeypatch.setattr(appmod.QInputDialog, "getItem", staticmethod(fake_get_item))
+
+    store = win._resolve_store_for_labeling()
+
+    items = seen["items"]
+    assert len(items) == 3, f"当前 + 2 场历史都要列出来：{items}"
+    assert "今天的会" in items[0] and "当前场次" in items[0]      # 当前场次排第一个
+    assert "上周的会" in items[1] and "1/1 位已命名" in items[1]   # 带标注进度
+    assert "上月的会" in items[2] and "未分说话人" in items[2]
+    assert seen["current"] == 0
+
+    assert store is not None
+    assert win._last_session["title"] == "上周的会"          # 选中的历史变成当前会话
+    assert [s.text for s in store.segments()] == ["line 1", "line 2"]
+    assert store.display_name("SPEAKER_00") == "张总"        # 历史会议里已命名的名字还在
+    assert old_a.is_file() and old_b.is_file()
+
+
+def test_label_meeting_picker_is_skipped_when_only_one_meeting(win, tmp_path, monkeypatch):
+    """只有一场时不该弹窗（点了直接进面板，不添一步多余点击）。"""
+    win.settings = dataclasses.replace(win.settings, output_dir=tmp_path / "会议记录")
+    store = _current_session(win)
+
+    def boom(*a, **k):
+        raise AssertionError("只有一场会议时不该弹选择框")
+
+    monkeypatch.setattr(appmod.QInputDialog, "getItem", staticmethod(boom))
+    assert win._resolve_store_for_labeling() is store
+
+
+def test_label_meeting_picker_lists_journal_without_audio(win, tmp_path, monkeypatch):
+    """关掉 SAVE_AUDIO 的历史场次（只有日志没 wav）也能选来复核，只是没试听。"""
+    win.settings = dataclasses.replace(win.settings, output_dir=tmp_path / "会议记录")
+    _write_history_meeting(tmp_path, "20261202_110000", "没录音的会", wav=False,
+                           mtime=time.time() - 3600)
+    monkeypatch.setattr(appmod.QInputDialog, "getItem",
+                        staticmethod(lambda *a, **k: (a[3][0], True)))
+
+    store = win._resolve_store_for_labeling()
+
+    assert store is not None and win._last_session["title"] == "没录音的会"
+    assert win._session_audio_path() == ""            # 没 wav → 面板不给试听按钮
+
+
+def test_label_historical_meeting_gets_its_audio_path(win, tmp_path, monkeypatch):
+    """选了历史会议后，复核面板的试听源要指向那场自己的 wav（含「文件名差几秒」配对）。"""
+    win.settings = dataclasses.replace(win.settings, output_dir=tmp_path / "会议记录")
+    d = tmp_path / "会议记录" / ".recording"
+    d.mkdir(parents=True, exist_ok=True)
+    # 日志与音频文件名差 1 秒（老版本就是两边各取 datetime.now()）
+    _write_history_meeting(tmp_path, "20261203_120000", "名字差一秒的会",
+                           wav=False, mtime=time.time() - 600)
+    wav = d / "rec_20261203_120001.wav"
+    wav.write_bytes(b"RIFF" + b"\x00" * 40)
+    os.utime(wav, (time.time() - 599, time.time() - 599))
+
+    monkeypatch.setattr(appmod.QInputDialog, "getItem",
+                        staticmethod(lambda *a, **k: (a[3][0], True)))
+    win._resolve_store_for_labeling()
+
+    assert win._session_audio_path() == str(wav)
+    win._open_label_dialog()
+    assert appmod.SpeakerLabelDialog.instances[-1]["clip_source"] == str(wav)
+
+
+def test_tray_label_action_is_wired_to_meeting_picker(win, tmp_path, monkeypatch):
+    """托盘菜单「复核发言人（听声音）」要真的能用（之前是置灰占位），并且同样开选择框。"""
+    assert win.tray_label_action.isEnabled()
+    win.settings = dataclasses.replace(win.settings, output_dir=tmp_path / "会议记录")
+    _current_session(win)
+    _write_history_meeting(tmp_path, "20261204_130000", "另一场会",
+                           mtime=time.time() - 300)
+    picked = []
+    monkeypatch.setattr(appmod.QInputDialog, "getItem",
+                        staticmethod(lambda *a, **k: (picked.append(list(a[3])) or a[3][0], True)))
+    win.tray_label_action.trigger()
+    assert picked and len(picked[0]) == 2              # 走了选择会议那一条路

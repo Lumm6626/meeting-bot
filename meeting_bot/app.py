@@ -695,13 +695,12 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(False)
         # 「标注说话人」独立动作：会后（或重启后对上一场）随时可重跑，可指定人数
         self.label_btn = QPushButton("复核发言人")
-        self.label_btn.setToolTip(
-            "打开发言人面板：每位参会者一张卡，可以「▶ 听一段」本场录音确认是谁，"
-            "填一次名字全场所他说的话一起改，同时这个声音学进声纹库（下次自动认人）")
         self.label_btn.setProperty("role", "secondary")
         self.label_btn.setFixedHeight(44)
         self.label_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.label_btn.setToolTip("对本场录音重新跑说话人标注（可指定人数提高准确率）")
+        self.label_btn.setToolTip(
+            "复核发言人：先选一场会议（当前场次或任意历史会议）→ 每位参会者一张卡，"
+            "点「▶ 听一段」放那场的录音确认是谁；填一次名字整场一起改，这个声音也学进声纹库")
         self.label_btn.setEnabled(False)
         row.addWidget(self.start_btn, 1)
         row.addWidget(self.stop_btn, 1)
@@ -1622,27 +1621,77 @@ class MainWindow(QMainWindow):
             return
         self._apply_manual_speakers(store, dlg.assignments)
 
-    def _resolve_store_for_labeling(self):
-        """取要标注的 store：优先当前会话；否则让用户从历史会议里选一场。"""
-        session = getattr(self, "_last_session", None)
-        audio_guess = getattr(session.get("recorder"), "audio_path", None) if session else None
-        if session and session.get("store") is not None and session["store"].segments():
-            return session["store"]
-        past = self._list_past_recordings()
-        if not past:
-            self.status.setText("没有可标注的会议记录（先录一场会议）")
+    def _labeling_candidates(self) -> list[dict]:
+        """可以拿来「复核发言人」的会议：当前场次（若有）排最前，后面是**所有**历史场次。
+
+        历史场次的 store 等到真选中了再读（一场几百 KB，全部载入没必要）。
+        “当前场次” = ``_last_session``（刚录完的那场，或上一次选中的历史场次）。
+        """
+        out: list[dict] = []
+        session = getattr(self, "_last_session", None) or {}
+        cur_store = session.get("store")
+        cur_jsonl = getattr(getattr(cur_store, "journal", None), "path", None)
+        if cur_store is not None and cur_store.segments():
+            speakers = cur_store.speakers()
+            started = session.get("started_at")
+            out.append({
+                "store": cur_store,
+                "jsonl": Path(cur_jsonl) if cur_jsonl else None,
+                "title": session.get("title") or "未命名会议",
+                "when": started.strftime("%m-%d %H:%M") if started else "",
+                "segments": len(cur_store.segments()),
+                "labels": len(speakers),
+                "named": sum(1 for sp in speakers if (sp.name or "").strip()),
+                "current": True,
+            })
+        for p in self._list_past_recordings():
+            if cur_jsonl is not None:
+                try:
+                    if Path(p["jsonl"]).resolve() == Path(cur_jsonl).resolve():
+                        continue           # 当前场次已经列在最前面
+                except OSError:
+                    pass
+            out.append({"store": None, "jsonl": p["jsonl"], "wav": p["wav"],
+                        "title": p["title"], "when": p["when"],
+                        "segments": p["segments"], "labels": p["labels"],
+                        "named": p["named"], "current": False})
+        return out
+
+    @staticmethod
+    def _candidate_label(index: int, item: dict) -> str:
+        """选择框里一行：标题 · 时间 · 句数 · 说话人标注进度（当前场次标尾巴上）。"""
+        if item.get("labels"):
+            state = f"声纹 {item.get('named', 0)}/{item['labels']} 位已命名"
+        else:
+            state = "未分说话人"
+        tail = " · ← 当前场次" if item.get("current") else ""
+        return (f"{index + 1}. {item['title']} · {item['when']} · "
+                f"{item['segments']} 句 · {state}{tail}")
+
+    def _choose_meeting_for_labeling(self) -> dict | None:
+        """让用户选要复核的会议（只有一场就直接用它，不弹窗）。"""
+        candidates = self._labeling_candidates()
+        if not candidates:
+            self.status.setText("没有可复核的会议记录（先录一场会议）")
             return None
-        labels = [f"{i + 1}. {p['title']} · {p['when']} · {p['segments']} 句"
-                  for i, p in enumerate(past)]
-        chosen, ok = QInputDialog.getItem(self, "选择会议", "选择要标注发言人的会议：",
-                                          labels, 0, False)
+        if len(candidates) == 1:
+            return candidates[0]
+        labels = [self._candidate_label(i, c) for i, c in enumerate(candidates)]
+        chosen, ok = QInputDialog.getItem(
+            self, "复核发言人", "选择要复核的会议（当前场次排第一）：",
+            labels, 0, False)
         if not ok or not chosen:
             return None
         try:
-            idx = labels.index(str(chosen))
+            return candidates[labels.index(str(chosen))]
         except ValueError:
             return None
-        pick = past[idx]
+
+    def _load_labeling_candidate(self, pick: dict):
+        """把选中的会议变成「当前会话」并返回它的 store（读不出来 → None）。"""
+        store = pick.get("store")
+        if store is not None:
+            return store
         try:
             title, started_at, store = load_journal(pick["jsonl"], attach_journal=True)
         except Exception as e:
@@ -1651,7 +1700,15 @@ class MainWindow(QMainWindow):
         self._last_session = {"store": store, "title": title,
                               "started_at": started_at or datetime.now(),
                               "recorder": None, "translator": None}
+        logger.info("复核发言人：选中历史会议 %s（%s 句）", title, len(store.segments()))
         return store
+
+    def _resolve_store_for_labeling(self):
+        """要复核的 store：让用户选一场会议（当前场次或任意历史场次）。"""
+        pick = self._choose_meeting_for_labeling()
+        if pick is None:
+            return None
+        return self._load_labeling_candidate(pick)
 
     def _apply_manual_speakers(self, store, assignments: dict[int, str]) -> None:
         """手工标注结果：写 store/日志 → 回填字幕 → 异步重导产物。"""
@@ -1710,6 +1767,10 @@ class MainWindow(QMainWindow):
         """可选：按声音自动聚类分组（慢），完成后会自动打开标注窗口改名。"""
         self._label_speakers_auto()
 
+    def _label_speakers_last_session(self) -> None:
+        """托盘菜单「复核发言人（听声音）」：和主界面按钮同一条路（可挑历史场次）。"""
+        self._label_speakers()
+
     def _label_speakers_auto(self) -> None:
         """老的自动聚类流程（选会议 → 人数 → 子进程标注 → 面板）。"""
         session = getattr(self, "_last_session", None)
@@ -1725,7 +1786,7 @@ class MainWindow(QMainWindow):
             self._run_label_job(audio_path, store, title, started_at, num,
                                 (session or {}).get("translator"))
             return
-        past = self._list_past_recordings()
+        past = [p for p in self._list_past_recordings() if p.get("wav") is not None]
         if not past:
             self.status.setText("没有可标注的录音（需要先录一场会议）")
             return
@@ -1772,38 +1833,63 @@ class MainWindow(QMainWindow):
                          daemon=True).start()
 
     def _list_past_recordings(self) -> list[dict]:
-        """历史会议清单（有逐字稿内容的录音，按时间倒序）。"""
+        """历史会议清单（日志里有逐字稿内容的场次，按时间倒序）。
+
+        以**日志**为准列（而不是以 wav 为准）：关掉 SAVE_AUDIO、或录音被移走的场次
+        也能选来复核发言人，只是面板里没有试听按钮；反而当半途崩掉的空壳日志
+        （名字里带 abandoned）不列。
+        """
         out: list[dict] = []
         try:
-            entries = sorted(self._recording_dir().glob("rec_*.wav"),
+            entries = sorted(self._recording_dir().glob("rec_*.jsonl"),
                              key=lambda p: p.stat().st_mtime, reverse=True)
         except OSError:
             return out
-        for wav in entries:
-            journal = self._pair_journal(wav)
-            if journal is None:
+        for journal in entries:
+            if "abandoned" in journal.name:
                 continue
             try:
-                j_title, j_started, _ = load_journal(journal)
-                n_add = sum('"t": "add"' in line or '"t":"add"' in line
-                            for line in journal.read_text(encoding="utf-8").splitlines())
+                j_title, j_started, j_store = load_journal(journal)
             except (OSError, ValueError):
                 continue
-            if n_add == 0:
-                continue
-            labels = 0
-            try:
-                _, _, j_store = load_journal(journal)
-                labels = len(j_store.speakers())
-            except (OSError, ValueError):
-                pass
-            if any(e["jsonl"] == journal for e in out):
-                continue                    # 同一场多段录音，只列一场
-            out.append({"wav": wav, "jsonl": journal,
-                        "title": j_title or wav.stem,
+            segs = j_store.segments()
+            if not segs:
+                continue                    # 空场次（没识别出任何句子）不列
+            speakers = j_store.speakers()
+            out.append({"wav": self._pair_wav(journal), "jsonl": journal,
+                        "title": j_title or journal.stem,
                         "when": (j_started.strftime("%m-%d %H:%M") if j_started else ""),
-                        "segments": n_add, "labels": labels})
+                        "started": j_started,
+                        "segments": len(segs), "labels": len(speakers),
+                        "named": sum(1 for sp in speakers if (sp.name or "").strip())})
+        # 按**会议开始时间**倒序（文件 mtime 会被事后改动打乱：重新标注、拷备份）
+        out.sort(key=lambda r: r.get("started") or datetime.min, reverse=True)
         return out
+
+    def _pair_wav(self, journal: Path) -> Path | None:
+        """找日志配对的 wav：同名优先，其次 mtime 最接近且在 5 分钟内。
+
+        （`_pair_journal` 的反向；历史版本日志与音频各取 datetime.now()，
+        同名会差 1 秒，长会里两边 mtime 还能差 1 分钟。）"""
+        exact = journal.with_suffix(".wav")
+        if exact.is_file():
+            return exact
+        try:
+            mtime = journal.stat().st_mtime
+        except OSError:
+            return None
+        best, best_gap = None, float("inf")
+        try:
+            for wav in self._recording_dir().glob("rec_*.wav"):
+                try:
+                    gap = abs(wav.stat().st_mtime - mtime)
+                except OSError:
+                    continue
+                if gap < best_gap:
+                    best, best_gap = wav, gap
+        except OSError:
+            return None
+        return best if best is not None and best_gap <= 300 else None
 
     def _pair_journal(self, wav: Path) -> Path | None:
         """找 wav 配对的日志：先按同名；找不到就取 mtime 最接近的日志（5 分钟内）。
@@ -2266,11 +2352,10 @@ class MainWindow(QMainWindow):
         if audio and Path(str(audio)).is_file():
             return str(audio)
         store = session.get("store")
-        journal = getattr(store, "journal", None) if store is not None else None
-        journal_path = getattr(journal, "path", None) if journal is not None else None
-        if journal_path:
-            wav = Path(str(journal_path)).with_suffix(".wav")
-            if wav.is_file():
+        if store is not None:
+            # 历史场次：日志同名的 wav，找不到就按 mtime 配对（老版本两边差 1 秒）
+            wav = self._audio_for_store(store)
+            if wav is not None:
                 return str(wav)
         return ""
 
