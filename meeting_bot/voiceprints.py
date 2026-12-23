@@ -132,6 +132,12 @@ class VoiceprintLibrary:
             return int((self._people.get((name or "").strip()) or {}).get("meetings") or 0)
 
     # ------------------------------------------------------------ 写（内存）
+    def export_people(self) -> dict[str, list[list[float]]]:
+        """导出「姓名 → 历史向量」快照：传给声纹子进程用（不可能让子进程读盘）。"""
+        with self._lock:
+            return {name: [list(v) for v in entry["vectors"]]
+                    for name, entry in self._people.items() if entry.get("vectors")}
+
     def add(self, name: str, vector) -> bool:
         """登记一条声纹样本（每人最多 20 条，超出丢最旧的）。"""
         key = (name or "").strip()
@@ -342,6 +348,7 @@ def _plan_segments(spans) -> dict[str, list[tuple[float, float]]]:
 
 # 模型只加载一次：一次会议几百段都走同一个实例（加载一次 ~10 秒，别每次重来）
 _EMBEDDER = None
+_BATCH_EMBEDDER = None
 
 def _load_embed_model(token: str | None = None):
     """加载 wespeaker 声纹模型，兼容新旧 huggingface_hub。
@@ -390,6 +397,51 @@ def _build_embedder(token: str | None = None):
 
     _EMBEDDER = _embed
     return _EMBEDDER
+
+
+def _build_batch_embedder(token: str | None = None, batch_size: int = 16):
+    """惰性构造**批量**声纹模型 → ``fn(chunks, sr) -> list[np.ndarray]``。
+
+    为什么要批量：同一台 CPU 上逐条前向 500ms/段（小批量抄不饱 14 个线程），
+    批量 16 段只要 141ms/段（实测）—— 会开 779 句的会，413 段向量从 3.5 分钟→ 1 分钟。
+
+    两个硬约束（踩过）：
+    - **同一批的 chunk 必须等长**（torch 要 stack 成 (B,1,T)）；
+    - **绝不能把长短不一的片段补零后混批**：实测 2 秒片段补到 3 秒，向量余弦只有
+      0.22（几乎变成另一段声音）→ 只能按长度分桶、桶内等长再批量（只剪不补）。
+    批量与逐条的向量实测余弦 = 1.000（数值一致）。
+    """
+    global _BATCH_EMBEDDER
+    if _BATCH_EMBEDDER is not None:
+        return _BATCH_EMBEDDER
+    import torch
+
+    model = _load_embed_model(token or (os.getenv("HF_TOKEN") or "").strip() or None)
+    if model is None:
+        raise RuntimeError("声纹模型不可用")
+    model.eval()
+
+    def _embed_batch(chunks, sample_rate: int) -> list[np.ndarray]:
+        out: list[np.ndarray] = []
+        size = max(1, int(batch_size))
+        for i in range(0, len(chunks), size):
+            part = list(chunks[i:i + size])
+            widths = {len(c) for c in part}
+            if len(widths) != 1 or 0 in widths:
+                # 不等长就 stack 不起来；也绝不偷偷截断（那会把向量带偏）——
+                # 抛出去让调用方按长度分桶或退回逐条
+                raise ValueError(f"批量声纹要求同一批等长，收到 {sorted(widths)}")
+            width = widths.pop()
+            arr = np.stack([np.asarray(c, dtype=np.float32) for c in part])
+            with torch.no_grad():
+                wave = torch.from_numpy(arr).unsqueeze(1)      # (B, 1, T)
+                res = model(wave)
+            res = res.reshape(len(part), -1).cpu().numpy().astype(np.float32)
+            out.extend(res)
+        return out
+
+    _BATCH_EMBEDDER = _embed_batch
+    return _BATCH_EMBEDDER
 
 def compute_speaker_embeddings(audio, sample_rate: int, spans,
                                embed_fn=None, token: str | None = None

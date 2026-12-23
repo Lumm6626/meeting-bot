@@ -24,7 +24,7 @@ from .audio_clip import ClipPlayer
 from .capture import AudioCapture, CaptureError
 from .config import (PROJECT_ROOT, ConfigError, Settings, load_settings,
                      secrets_source)
-from .export import export_all, meeting_dir, write_transcript
+from .export import export_all, meeting_dir, patch_minutes_names, write_transcript
 from .logging_setup import setup_logging
 from .subtitle import SubtitleWindow
 from .speaker_dialog import SpeakerLabelDialog
@@ -240,6 +240,11 @@ OFFLINE_NO_AUDIO = "[提示] 未保存录音（SAVE_AUDIO=false），跳过会�
 # 在线聚类 + 认熟人。FAST_DIARIZE=false 时退回「先导出无名字产物，再后台跑全量标注」。
 FAST_DIARIZE_TIMEOUT = 900.0          # 兜底超时（89 分钟的会实测 2.6 分钟）
 FAST_DIARIZE_STATUS = "正在快速识别发言人（约 1~3 分钟，纪要会直接带名字）…"
+# 复核发言人式的「现场等结果」：回合级声纹（批量 + 常驻子进程）实测 16 分钟的会
+# 首次 25 秒（含模型加载）、之后 10 秒；逐句进度直接刷在状态栏上
+FAST_LABEL_STATUS = "正在分出说话人（回合级声纹，通常 10~60 秒）…"
+FAST_LABEL_PROGRESS = "正在分出说话人… 已算 {done}/{total} 段声纹"
+FAST_LABEL_DONE = "说话人已分出：{speakers} 人（认出熟人 {named} 位），正在打开复核面板…"
 FAST_DIARIZE_DONE = "发言人已识别：{speakers} 人（认出熟人 {named} 位）"
 # 结束后转入后台时发的托盘气泡（窗口已收起，这是用户唯一看得见的进度提示）
 # 认人只能到「相似度够高」为止；剩下的人必须人耳听一句才能确定（面板里有 ▶ 试听）
@@ -589,6 +594,8 @@ class RecorderBridge(QObject):
     speaker_suggestions = pyqtSignal(object)
     # 云端识别自检结果（state, 提示文案, 是否可重试）
     cloud_status = pyqtSignal(str, str, bool)
+    # 复核发言人：快速分人失败（后台线程 → GUI 线程）→ 问要不要改跑全量精修
+    fast_label_failed = pyqtSignal(str)
 
 
 class MainWindow(QMainWindow):
@@ -610,11 +617,22 @@ class MainWindow(QMainWindow):
         self.bridge.diarized.connect(self._on_diarized)
         self.bridge.speaker_suggestions.connect(self._on_speaker_suggestions)
         self.bridge.cloud_status.connect(self._on_cloud_status)
+        self.bridge.fast_label_failed.connect(self._on_fast_label_failed)
+        # CLOSE_TO_TRAY=false 的退出路径不走 _quit_app，这里再兜一层：进程退之前把
+        # 分人子进程收掉（否则它会把正在算的请求跑完、一直占 CPU/内存）
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.aboutToQuit.connect(self._close_fast_diarizer)
+            except Exception:
+                pass
         # 声纹库（本地 声纹库.json）：会后认「熟人」，改名即学习。IO 异常由库自己吞掉。
         self._voiceprints = VoiceprintLibrary()
         # 试听（标记面板里「▶ 听一段」）：一个播放器复用；面板打开时预载切片并开好
         # 输出流，点下去就出声（切片在内存里，没有临时文件）
         self._clip_player = ClipPlayer()
+        # 快速分人的常驻子进程（模型只加载一次，之后每次复核只算向量）
+        self._fast_diarizer = None
         self._reset_voiceprints()
         # 关窗触发收尾时置 True：导出完成后由 _on_finished 直接退出应用
         # （只有 CLOSE_TO_TRAY=false 的旧语义会走到这里）
@@ -954,6 +972,7 @@ class MainWindow(QMainWindow):
             self._clip_player.close()     # 关掉输出流（播放线程是 daemon，也要主动收）
         except Exception:
             pass
+        self._close_fast_diarizer()       # 快速分人子进程（模型几百 MB，别留在内存里）
         self._hide_tray()
         self.subtitle.hide()
         app = QApplication.instance()
@@ -1532,12 +1551,14 @@ class MainWindow(QMainWindow):
         return None
 
     def _label_speakers(self) -> None:
-        """主入口：**按声纹标注发言人**（一位参会者一张卡，填名字一次全场生效）。
+        """主入口：**复核 / 标注发言人**（选会议 → 分人 → 一位一张卡 → 听声音填名字）。
 
         流程：
-        1. 本场已有声纹标签（pyannote 分出的 SPEAKER_xx）→ 直接开声纹面板；
-        2. 还没有 → 问「要先用声纹分出参会者吗」，同意就后台标注（完成后自动弹面板）；
-        3. 用户不想等 / 没录音 → 退回逐句标注（对照稿子手工指定）。
+        1. 本场已有声纹标签（SPEAKER_xx）→ 直接开复核面板；
+        2. 还没有 → 跑**快速分人**（回合级声纹 + 常驻子进程，通常 10~60 秒，状态栏带
+           进度），出结果自动弹面板；
+        3. 快速分人不出来（没配 HF_TOKEN / 模型不可用 / 失败）→ 才问要不要改跑
+           **全量精修**（pyannote，0.5~1.5 倍会议时长），或退回逐句手工标注。
         """
         store = self._resolve_store_for_labeling()
         if store is None:
@@ -1549,21 +1570,74 @@ class MainWindow(QMainWindow):
         if self._has_speaker_labels(store):
             self._open_label_dialog()
             return
-
         audio = self._audio_for_store(store)
         if audio is None:
             self.status.setText("找不到这场会议的录音，只能用逐句标注")
             self._label_segments_by_hand(store)
             return
+        if bool(getattr(self.settings, "fast_diarize", True)):
+            self._run_fast_label_job(audio, store)
+            return
+        self._ask_full_label(store, audio)
 
+    def _run_fast_label_job(self, audio: Path, store) -> None:
+        """后台跑快速分人（回合级声纹，10~60 秒）：界面不卡，状态栏带进度。"""
+        self._pending_label_store = store
+        self.label_btn.setEnabled(False)
+        self.label_btn.setText("分人中…")
+        self.status.setText(FAST_LABEL_STATUS)
+        session = getattr(self, "_last_session", None) or {}
+        title = session.get("title") or "未命名会议"
+        started_at = session.get("started_at") or datetime.now()
+
+        def worker() -> None:
+            msg = "快速分人失败（可能缺 HF_TOKEN / 声纹模型不可用）"
+            try:
+                result = self._fast_diarize_store(audio, store)
+            except Exception as e:            # 兜底：任何异常都得让按钮回来
+                logger.exception("快速分人线程异常")
+                result = None
+                msg = f"快速分人出错：{e}"
+            if not result:
+                self.bridge.fast_label_failed.emit(msg)
+                return
+            try:
+                # 逐字稿本地重写（零 token）；纪要只就地换人名，不重新调 LLM
+                self._reexport_local(store, title, started_at)
+            except Exception as e:
+                logger.warning("快速分人后重导失败：%s", e)
+            self.bridge.diarized.emit(True, FAST_LABEL_DONE.format(**result))
+
+        threading.Thread(target=worker, name="fast-label", daemon=True).start()
+
+    def _on_fast_label_failed(self, msg: str) -> None:
+        """GUI 线程：快速分人失败 → 问要不要改跑全量精修（很慢），或逐句标注。"""
+        try:
+            self.label_btn.setText("复核发言人")
+            self.label_btn.setEnabled(True)
+        except AttributeError:
+            pass
+        self.status.setText(msg)
+        store = getattr(self, "_pending_label_store", None)
+        if store is None:
+            return
+        audio = self._audio_for_store(store)
+        if audio is None:
+            self._label_segments_by_hand(store)
+            return
+        self._ask_full_label(store, audio, reason=msg)
+
+    def _ask_full_label(self, store, audio: Path, reason: str = "") -> None:
+        """兜底：问要不要跑全量 pyannote 精修（0.5~1.5 倍会议时长），否则逐句标注。"""
+        head = f"{reason}\n\n" if reason else ""
         answer = QMessageBox.question(
             self, "按声纹标注发言人",
-            "本场还没区分说话人。\n\n"
-            "要先用声纹把参会者分出来吗？\n"
-            "（后台运行，约会议时长的 0.5~1.5 倍；完成后会自动弹出命名面板，"
-            "命名一次以后每场都能自动认人）",
+            head + "要改用**全量精修**（pyannote 聚类）吗？\n\n"
+            "精修很慢：约会议时长的 0.5~1.5 倍（16 分钟的会要 8~24 分钟），"
+            "后台运行，完成后会自动弹出命名面板。\n"
+            "选「否」＝ 对照逐字稿逐句手工指定发言人（马上开始）。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes)
+            QMessageBox.StandardButton.No)
         if answer == QMessageBox.StandardButton.Yes:
             session = getattr(self, "_last_session", None) or {}
             title = session.get("title") or "未命名会议"
@@ -1735,33 +1809,13 @@ class MainWindow(QMainWindow):
         self._re_export_current(len(assignments))
 
     def _re_export_current(self, changed: int = 0) -> None:
-        """把当前 store 重新导出（有 translator 时重生成纪要，否则只更逐字稿）。"""
+        """把当前 store 重新导出（本地版：重写逐字稿 + 纪要里就地换人名，零 token）。"""
         store = self._current_store()
         session = getattr(self, "_last_session", None)
         if store is None or session is None:
             return
-        translator = session.get("translator")
-        if translator is None:
-            try:
-                if getattr(self.settings, "opencode_api_key", "").strip():
-                    translator = Translator(self.settings)
-            except Exception:
-                translator = None
-        title = session.get("title") or "未命名会议"
-        started_at = session.get("started_at") or datetime.now()
-
-        def work():
-            try:
-                if translator is not None:
-                    export_all(store, self.settings, title, started_at,
-                               translator=translator)
-                else:
-                    d = meeting_dir(self.settings, title, started_at)
-                    write_transcript(store, d, title, started_at)
-            except Exception:
-                pass
-
-        threading.Thread(target=work, daemon=True).start()
+        self._reexport_local(store, session.get("title") or "未命名会议",
+                             session.get("started_at") or datetime.now())
 
     def _auto_label_speakers(self) -> None:
         """可选：按声音自动聚类分组（慢），完成后会自动打开标注窗口改名。"""
@@ -2013,57 +2067,83 @@ class MainWindow(QMainWindow):
             return session.get("translator")
         return None
 
-    def _fast_identify(self, recorder) -> dict | None:
-        """会后**快速认人**：发言回合 → 声纹向量 → 聚类 + 认熟人（子进程，1~3 分钟）。
+    def _get_fast_diarizer(self):
+        """常驻「快速分人」子进程客户端（懒创建：模型只在真要用时加载一次）。"""
+        client = getattr(self, "_fast_diarizer", None)
+        if client is None:
+            from .diarize_client import FastDiarizer
+            # token 必须显式传：密钥可能只在 Windows 凭据管理器里（环境变量里没有），
+            # 子进程拿不到 token 就加载不了声纹模型 → 每次快速分人都失败回落。
+            client = FastDiarizer(token=str(getattr(self.settings, "hf_token", "") or ""))
+            self._fast_diarizer = client
+        return client
 
-        为什么快：pyannote 全量聚类要 0.5~1.5 倍会议时长（50 分钟的会跑 75 分钟），
-        而这里假定「一个发言回合里只有一个人在说」（VAD 已经切好），只对每个回合算
-        一条声纹向量（实测 3 秒片段 150 ms），几百个回合约 1~2 分钟出结果。
+    def _close_fast_diarizer(self) -> None:
+        """收掉快速分人子进程（幂等，可在退出路径重复调用）。"""
+        client, self._fast_diarizer = getattr(self, "_fast_diarizer", None), None
+        closer = getattr(client, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
 
-        成功后：spans 回填到语句（写日志）、认出的名字直接落进 store（逐字稿/纪要
-        立刻带人名）、簇平均向量学进声纹库（下次更容易认出）。失败/超时返回 None，
-        后续仍会走原来的全量标注流程 —— 认人是增强项，绝不能拖住产物。
+    def _fast_diarize_store(self, audio: Path, store, *, num_speakers: int = 0,
+                            status_prefix: str = FAST_LABEL_STATUS,
+                            progress_fmt: str = FAST_LABEL_PROGRESS) -> dict | None:
+        """**快速分说话人**：发言回合 → 声纹向量（批量）→ 聚类 + 认熟人。
+
+        这是「复核发言人 / 标注说话人」的默认路子，替代原来每次都要跑的全量 pyannote
+        （0.5~1.5 倍会议时长：16 分钟的会要 8~24 分钟）。快的三件事：
+
+        1. **回合级**而不是全量聚类：VAD 已经把发言回合切好了，一个回合基本只有一个人
+           在说 → 一个回合只算一条声纹向量（先把回合里最长的那段剪成 3 秒）；
+        2. **批量前向 + 常驻子进程**：16 段一起前向 141ms/段（逐条 500ms/段），而且
+           模型在子进程里只加载一次（冷启动 20+ 秒只在第一次付）；
+        3. **按长度分桶**：只剪不补（补零会把向量带偏），同桶等长才能批量 stack。
+
+        实测（本机 CPU，16 分钟的会 / 94 回合 / 90 段窗口）：首次 25 秒、之后 9 秒。
+
+        成功后：spans 回填进语句（写日志）、认出的名字落进 store、簇平均向量学进声纹库。
+        失败返回 None（调用方退回全量标注 / 手工标注），绝不把人卡在这里。
         """
         settings = self.settings
-        if not bool(getattr(settings, "fast_diarize", True)):
-            return None
         if not (getattr(settings, "hf_token", "") or "").strip():
             return None
-        audio = getattr(recorder, "audio_path", None)
         try:
             has_audio = audio is not None and Path(audio).is_file()
         except OSError:
             has_audio = False
-        if not has_audio:
-            return None
-        store = getattr(recorder, "store", None)
-        if store is None:
+        if not has_audio or store is None:
             return None
         from .fast_identify import build_turns
 
         turns = build_turns(store.segments())
         if not turns:
             return None
-        import json
-        import tempfile
-
-        self.bridge.status.emit(FAST_DIARIZE_STATUS)
-        spans_path = Path(tempfile.mkstemp(suffix=".json", prefix="turns_")[1])
-        try:
-            spans_path.write_text(json.dumps([[float(a), float(b)] for a, b in turns],
-                                             ensure_ascii=False), encoding="utf-8")
-            data = self._run_diarizer_subprocess(
-                Path(audio), None, timeout=FAST_DIARIZE_TIMEOUT,
-                extra_args=["--fast", "--spans", str(spans_path),
-                            "--first-index", str(self._next_speaker_index(store))])
-        except Exception as e:
-            self.bridge.status.emit(f"[提示] 快速识别发言人失败（不影响产物）：{e}")
-            return None
-        finally:
+        library = None
+        if self._voiceprint_on():
             try:
-                spans_path.unlink()
-            except OSError:
+                library = self._voiceprints.export_people()
+            except Exception:
+                library = None
+        first_index = self._next_speaker_index(store)
+        self.bridge.status.emit(status_prefix)
+
+        def _progress(done: int, total: int) -> None:
+            try:
+                self.bridge.status.emit(progress_fmt.format(done=done, total=total))
+            except Exception:
                 pass
+
+        try:
+            data = self._get_fast_diarizer().fast_diarize(
+                Path(audio), turns, num_speakers=num_speakers,
+                first_index=first_index, library=library, on_progress=_progress)
+        except Exception as e:
+            logger.warning("快速分人失败：%s", e)
+            self.bridge.status.emit(f"[提示] 快速分人失败（不影响产物）：{e}")
+            return None
 
         spans = [(float(a), float(b), str(lbl)) for a, b, lbl in data.get("spans") or []]
         names = {str(k): str(v) for k, v in (data.get("names") or {}).items() if v}
@@ -2082,10 +2162,23 @@ class MainWindow(QMainWindow):
                     store.update(seg.seq, speaker=seg.speaker)
         for label, name in names.items():
             store.set_speaker_name(label, name)
+        # 簇的平均向量先落进会议日志 + 本场内待用表：复核面板靠它给「疑似谁」建议，
+        # 用户在面板里给没认出来的人起名时也是靠它把声音学进声纹库
+        embeddings = {str(k): _to_floats(v)
+                      for k, v in (data.get("embeddings") or {}).items()}
+        for label, vector in embeddings.items():
+            try:
+                store.record_voice_vector(label, vector)
+            except Exception as e:
+                logger.warning("记录声纹向量失败（%s）：%s", label, e)
+            try:
+                self._pending_vectors.setdefault(label, vector)
+            except Exception:
+                pass
         # 学习：簇的平均向量比单句稳，直接入库（每人上限 20 条，自动丢最旧）
         learned = 0
         if self._voiceprint_on():
-            for label, vector in (data.get("embeddings") or {}).items():
+            for label, vector in embeddings.items():
                 name = names.get(str(label))
                 if not name:
                     continue
@@ -2096,7 +2189,28 @@ class MainWindow(QMainWindow):
                     pass
             if learned:
                 self._voiceprints.save()
-        return {"speakers": len(store.speakers()), "named": len(names)}
+        logger.info("快速分人完成：%s 句 → 回合 %s 个，用时 %s 秒，%s 位发言人（认出熟人 %s 位）",
+                    len(store.segments()), len(turns), data.get("elapsed"),
+                    len(store.speakers()), len(names))
+        return {"speakers": len(store.speakers()), "named": len(names),
+                "elapsed": data.get("elapsed"), "learned": learned}
+
+    def _fast_identify(self, recorder) -> dict | None:
+        """会后**快速认人**：导出前先分出说话人并认熟人（纪要一次成型就带人名）。
+
+        为什么快：全量 pyannote 要 0.5~1.5 倍会议时长（50 分钟的会跑 75 分钟），而
+        回合级声纹 + 批量向量 + 常驻子进程实测「16 分钟的会 25 秒 / 之后 9 秒」。
+        成功后 spans 回填、名字落 store、簇向量入库；失败返回 None，后续仍走全量标注
+        —— 认人是增强项，绝不能拖住产物。
+        """
+        if not bool(getattr(self.settings, "fast_diarize", True)):
+            return None
+        audio = getattr(recorder, "audio_path", None)
+        store = getattr(recorder, "store", None)
+        return self._fast_diarize_store(
+            Path(audio) if audio else None, store,
+            status_prefix=FAST_DIARIZE_STATUS,
+            progress_fmt=FAST_LABEL_PROGRESS)
 
     @staticmethod
     def _next_speaker_index(store) -> int:
@@ -2122,7 +2236,7 @@ class MainWindow(QMainWindow):
         """
         self.status.setText(msg)
         try:
-            self.label_btn.setText("标注说话人")
+            self.label_btn.setText("复核发言人")
             self.label_btn.setEnabled(True)
         except AttributeError:
             pass
@@ -2255,12 +2369,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _current_store(self):
-        """标记相关操作的 store：优先当前会话，其次历史场次。"""
-        rec = getattr(self, "recorder", None)
-        if rec is not None:
-            return getattr(rec, "store", None)
+        """标记相关操作的 store：**以 _last_session 为准**（当前场次或选中的历史场次）。
+
+        不能再优先 ``self.recorder.store``：录音结束后 recorder 引用还在，于是「本会话
+        录过音 + 从选择框挑一场历史会议复核」时，面板/改名会落到刚录那场的 store 上。
+        """
         session = getattr(self, "_last_session", None)
-        return session.get("store") if session else None
+        if session and session.get("store") is not None:
+            return session.get("store")
+        rec = getattr(self, "recorder", None)
+        return getattr(rec, "store", None) if rec is not None else None
 
     def _open_label_dialog(self) -> None:
         """打开**声纹命名面板**：一个声纹一张卡（声纹库匹配建议 + 示例发言 + 名字框）。
@@ -2383,14 +2501,17 @@ class MainWindow(QMainWindow):
                 self._suggestion_scores[label] = float(hits[0][1])
 
     def _apply_label_names(self, names: dict[str, str]) -> None:
-        """面板确认：写 store → 声纹学习 → 回填字幕 → 异步重导产物。"""
+        """面板确认：写 store → 声纹学习 → 回填字幕 → 异步重导产物（不调 LLM）。"""
         store = self._current_store()
         if not store or not names:
             return
+        renames: dict[str, str] = {}
         for label, name in names.items():
             before = store.display_name(label)
             store.set_speaker_name(label, name)
-            if store.display_name(label) != before:
+            after = store.display_name(label)
+            if after != before:
+                renames[before] = after
                 self._learn_rename(label, name)
         self._sync_subtitle_names()
         refresh = getattr(self.subtitle, "refresh_names", None)
@@ -2401,31 +2522,70 @@ class MainWindow(QMainWindow):
         self.status.setText(f"已命名 {len(names)} 位说话人，逐字稿/纪要已更新")
         if not self.isVisible():
             self._tray_notify("说话人已命名", f"已命名 {len(names)} 位，产物已更新")
-        # 异步重导出（带姓名）：本场有 translator 就重生成纪要；历史场次无 translator
-        # 时只覆盖逐字稿（不能把旧纪要冲成占位符）
         session = getattr(self, "_last_session", None)
         if session is not None:
-            translator = session.get("translator")
-            if translator is None:
-                try:
-                    if getattr(self.settings, "opencode_api_key", "").strip():
-                        translator = Translator(self.settings)
-                except Exception:
-                    translator = None
-            title = session.get("title") or "未命名会议"
-            started_at = session.get("started_at") or datetime.now()
+            self._reexport_local(
+                store, session.get("title") or "未命名会议",
+                session.get("started_at") or datetime.now(), renames=renames)
 
-            def _reexport():
+    def _reexport_local(self, store, title: str, started_at: datetime,
+                        renames: dict[str, str] | None = None) -> None:
+        """重导产物（**本地版、零 token**）：逐字稿本地重写 + 纪要里就地换人名。
+
+        复核/改名是最高频动作，但以前每次都会 export_all → 又让 LLM 整篇重写纪要
+        （等十几秒 + 几千 token，内容还可能变）。逐字稿本来就是本地渲染的，纪要只需
+        把「发言人A → 张总」换掉 —— 改名不需要模型。
+
+        两个保护：① 多个入口（改名 / 快速分人 / 逐句标注）可能同时触发重导 → 用锁
+        串行化，别两个线程同时写同一个 docx；② REEXPORT_MINUTES_LLM=true 时如果
+        LLM 失败会写出「纪要生成失败」占位 —— 那就把原纪要还回去（不能把能用的弄坏）。
+        """
+        def work() -> None:
+            lock = getattr(self, "_reexport_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._reexport_lock = lock
+            with lock:
                 try:
-                    if translator is not None:
-                        export_all(store, self.settings, title, started_at,
-                                   translator=translator)
-                    else:
-                        d = meeting_dir(self.settings, title, started_at)
-                        write_transcript(store, d, title, started_at)
-                except Exception:
-                    pass
-            threading.Thread(target=_reexport, daemon=True).start()
+                    directory = meeting_dir(self.settings, title, started_at)
+                    write_transcript(store, directory, title, started_at)
+                    patched = bool(renames) and patch_minutes_names(
+                        directory / "纪要.docx", renames or {})
+                    if bool(getattr(self.settings, "reexport_minutes_llm", False)):
+                        self._reexport_minutes_with_llm(store, directory, title,
+                                                        started_at)
+                        return
+                    logger.info("本地重导完成：逐字稿已重写%s（未调 LLM）",
+                                "，纪要人名已就地替换" if patched else "")
+                except Exception as e:
+                    logger.warning("本地重导失败：%s", e)
+
+        threading.Thread(target=work, name="reexport-local", daemon=True).start()
+
+    def _reexport_minutes_with_llm(self, store, directory: Path, title: str,
+                                   started_at: datetime) -> None:
+        """显式开启 REEXPORT_MINUTES_LLM 时：让 LLM 按新名字重写纪要（失败则保留旧件）。"""
+        translator = self._journal_translator(store)
+        if translator is None:
+            try:
+                if getattr(self.settings, "opencode_api_key", "").strip():
+                    translator = Translator(self.settings)
+            except Exception:
+                translator = None
+        if translator is None:
+            return
+        target = directory / "纪要.docx"
+        backup = target.read_bytes() if target.is_file() else None
+        export_all(store, self.settings, title, started_at, translator=translator)
+        try:
+            from docx import Document
+
+            text = ("\n").join(p.text for p in Document(str(target)).paragraphs)
+            if backup is not None and ("纪要生成失败" in text or "未生成纪要" in text):
+                target.write_bytes(backup)      # LLM 失败：把原来能用的纪要还回去
+                logger.warning("纪要重写失败（占位内容），已恢复原纪要")
+        except Exception as e:
+            logger.warning("校验重写后的纪要失败：%s", e)
 
     def _adopt_named(self, store) -> bool:
         """把「本场已有人名」的标签向量入库（自动应用 / 用户先前手动改名都算）。"""

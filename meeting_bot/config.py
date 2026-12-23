@@ -110,6 +110,10 @@ class Settings:
     # 聚类 + 认熟人（1~3 分钟），这样逐字稿和纪要一次成型就带人名，不必等全量 pyannote
     # 跑完再重导（重导还要再调一次 LLM）。关掉则退回「先导出无名字 → 后台全量标注」。
     fast_diarize: bool = True
+    # 改名/复核后是否重新调 LLM 生成纪要（REEXPORT_MINUTES_LLM，默认 false）：
+    # 默认只本地重写逐字稿 + 把纪要里的人名就地换掉 —— 零 token、秒出。
+    # 想让纪要按新名字整篇重写（会花几千 token、内容也可能变）才打开它。
+    reexport_minutes_llm: bool = False
     # 声纹库（VOICEPRINT_ENABLED / VOICEPRINT_THRESHOLD）：会后算声纹向量记住「谁的声音」，
     # 下次自动认人；用户在表格里改名即入库学习。库是本机 声纹库.json（已 git 忽略）。
     voiceprint_enabled: bool = True
@@ -333,6 +337,7 @@ def load_settings(env_path: Path | None = None) -> Settings:
         save_audio=_bool_env("SAVE_AUDIO", True),
         offline_diarize=_bool_env("OFFLINE_DIARIZE", True),
         fast_diarize=_bool_env("FAST_DIARIZE", True),
+        reexport_minutes_llm=_bool_env("REEXPORT_MINUTES_LLM", False),
         voiceprint_enabled=_bool_env("VOICEPRINT_ENABLED", True),
         voiceprint_threshold=_float_env_or("VOICEPRINT_THRESHOLD", 0.75),
     )

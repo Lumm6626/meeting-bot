@@ -2,6 +2,7 @@
 """导出：逐字稿 Markdown + 纪要 Word。"""
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -86,6 +87,109 @@ def minutes_to_docx(minutes: MinutesResult, path: Path) -> Path:
         doc.add_paragraph(_xml_safe(p), style="List Bullet")
     doc.save(str(path))
     return path
+
+
+def _iter_paragraphs(doc):
+    """文档里所有段落（含表格，递归下钻）——纪要模板可能把人名放进表格。
+
+    合并单元格在 python-docx 的 ``row.cells`` 里会重复返回同一个 tc，按 XML 路径去重。
+    """
+    seen: set[str] = set()
+
+    def _yield(paragraph):
+        try:
+            key = paragraph._element.getroottree().getpath(paragraph._element)
+        except Exception:
+            key = ""
+        if key and key in seen:
+            return None
+        if key:
+            seen.add(key)
+        return paragraph
+
+    for paragraph in doc.paragraphs:
+        got = _yield(paragraph)
+        if got is not None:
+            yield got
+
+    def _walk_tables(tables):
+        for table in list(tables or []):
+            for row in table.rows:
+                for cell in row.cells:
+                    for paragraph in cell.paragraphs:
+                        got = _yield(paragraph)
+                        if got is not None:
+                            yield got
+                    yield from _walk_tables(getattr(cell, "tables", []) or [])
+
+    yield from _walk_tables(getattr(doc, "tables", []) or [])
+
+
+def _set_paragraph_text(paragraph, text: str) -> None:
+    """整段文本写进第一个 run（保住它的字号/加粗），其余 run 清空。
+
+    注：这会把一段里多个 run 的**逐 run 格式**合并成第一个 run 的格式 —— 人名替换是
+    本地尽力而为（纪要正文通常整段同一格式）；需要完全保真就把 REEXPORT_MINUTES_LLM
+    打开，让 LLM 重写纪要。
+    """
+    runs = list(paragraph.runs)
+    if not runs:
+        paragraph.add_run(text)
+        return
+    runs[0].text = text
+    for run in runs[1:]:
+        run.text = ""
+
+
+def patch_minutes_names(path: Path, renames: dict[str, str]) -> bool:
+    """把纪要里出现的旧显示名就地换成新名字（本地改 docx，**不调 LLM、零 token**）。
+
+    为什么需要它：复核/改名是最高频的动作（听完一段确认是谁 → 填名字），而以前每次
+    都走 ``export_all`` → 又让 LLM 把纪要整篇重写一遍：要等十几秒、花几千 token，
+    内容还可能和原来不一样。逐字稿本来就是本地渲染的；纪要只需把「发言人A → 张总」
+    原地替换 —— 改名这件事根本不需要模型。
+
+    细节（踩过）：
+    - 单趟替换（长名字优先 + 转义）：不能逐个 ``str.replace`` —— 那样
+      ``{发言人A: 发言人B, 发言人B: 李四}`` 会把 A 连锁改成李四，旧名是别人名字的
+      子串时也会误伤；
+    - 先写临时文件再 ``os.replace``：直接覆盖原 docx 时如果在写到一半失败（磁盘满 /
+      被占用），原纪要会被截断成损坏文件；
+    - 返回是否真的改动了；文件不存在 / 老名字没出现 / 文档打不开 → False（不抛）。
+    需要「按新名字整篇重写纪要」时把 .env 的 REEXPORT_MINUTES_LLM=true 打开。
+    """
+    pairs = [(str(old), str(new)) for old, new in dict(renames or {}).items()
+             if str(old).strip() and str(new).strip() and str(old) != str(new)]
+    target = Path(path)
+    if not pairs or not target.is_file():
+        return False
+    pairs.sort(key=lambda item: len(item[0]), reverse=True)   # 长名字优先，避免被前缀吃掉
+    mapping = dict(pairs)
+    pattern = re.compile("|".join(re.escape(old) for old, _ in pairs))
+    try:
+        doc = Document(str(target))
+    except Exception:
+        return False
+    changed = False
+    for paragraph in _iter_paragraphs(doc):
+        text = paragraph.text
+        new_text = pattern.sub(lambda m: mapping[m.group(0)], text)
+        if new_text != text:
+            _set_paragraph_text(paragraph, new_text)
+            changed = True
+    if not changed:
+        return False
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        doc.save(str(tmp))
+        os.replace(str(tmp), str(target))
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+    return True
 
 
 def export_all(store: TranscriptStore, settings: Settings, title: str,

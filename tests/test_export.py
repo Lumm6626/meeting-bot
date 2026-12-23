@@ -280,3 +280,47 @@ def test_export_all_template_defaults_to_standard(tmp_path):
     _FakeTranslator.called.clear()
     export_all(store, s, "周会", datetime(2026, 10, 16, 9, 30), translator=_FakeTranslator())
     assert _FakeTranslator.called == ["standard"]
+
+
+# ---------------------------------------------------------------------------
+# 改名/复核重导：纪要就地换人名（零 token，不调 LLM）
+# ---------------------------------------------------------------------------
+
+def test_patch_minutes_names_replaces_old_display_names(tmp_path):
+    """把纪要里的「发言人A → 张总」就地改掉，不重新生成文档、不调模型。"""
+    from meeting_bot.export import patch_minutes_names
+
+    s = _settings(tmp_path)
+    d = meeting_dir(s, "周会", datetime(2026, 10, 16, 9, 30))
+    path = d / "纪要.docx"
+    minutes = MinutesResult(title="周会纪要", summary="发言人A 汇报了进度",
+                            key_points=["发言人B 提出疑问"],
+                            action_items=[ActionItem(task="发言人A 跟进", owner="发言人A")])
+    minutes_to_docx(minutes, path)
+
+    assert patch_minutes_names(path, {"发言人A": "张总", "发言人B": "李四"}) is True
+    text = _docx_text(path)
+    assert "张总 汇报了进度" in text and "李四 提出疑问" in text
+    assert "发言人A" not in text and "发言人B" not in text
+
+    # 再改一次没有旧名字了 → 返回 False（幂等，不乱动文件）
+    assert patch_minutes_names(path, {"发言人A": "张总"}) is False
+
+
+def test_patch_minutes_names_handles_split_runs_and_missing_file(tmp_path):
+    """python-docx 里一段常被拆成多个 run：替换后文本要完整（不能只改到半个名字）。"""
+    from meeting_bot.export import patch_minutes_names
+
+    path = tmp_path / "纪要.docx"
+    doc = Document()
+    para = doc.add_paragraph()
+    para.add_run("发言人")
+    para.add_run("A")
+    para.add_run(" 提出了方案")
+    doc.save(str(path))
+
+    assert patch_minutes_names(path, {"发言人A": "张总"}) is True
+    assert "张总 提出了方案" in _docx_text(path)
+    # 文件不存在 / 名字为空：不抛、返回 False
+    assert patch_minutes_names(tmp_path / "nope.docx", {"a": "b"}) is False
+    assert patch_minutes_names(path, {"": "张总"}) is False

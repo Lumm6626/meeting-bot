@@ -141,6 +141,24 @@ def _no_embedding_model(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_fast_diarizer(monkeypatch):
+    """默认不真起「快速分人」子进程（第一次要加载 20 秒声纹模型）。
+
+    替身直接抛错 → 走「快速分人失败」的回落路径；要测快速分人成功的用例在自己的
+    测试体里再 monkeypatch 成自己的假客户端（后设的覆盖本 fixture）。
+    """
+    class _DeadClient:
+        def fast_diarize(self, *a, **k):
+            raise RuntimeError("快速分人子进程不可用（测试替身）")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(appmod.MainWindow, "_get_fast_diarizer",
+                        lambda self: _DeadClient())
+
+
+@pytest.fixture(autouse=True)
 def _no_preload(monkeypatch):
     """整个模块禁用后台预热：它在后台 import torch（持 GIL 数秒），会让依赖时序的
     用例（后台初始化线程）随机变慢/超时。真实启动行为由 test_preload_runs 覆盖。"""
@@ -2300,19 +2318,33 @@ _FAST_PAYLOAD = {
 }
 
 
-def _fake_fast_subprocess(monkeypatch, calls, payload=None):
-    """快速认人子进程替身：返回 spans + names + 簇向量，记录传入参数。"""
+def _fake_fast_diarizer(monkeypatch, calls, payload=None, boom=None):
+    """「快速分人」客户端替身：返回 spans + names + 簇向量，记录传入参数。
+
+    不再经过子进程：真实现是 ``diarize_client.FastDiarizer``（常驻子进程 + 批量前向），
+    这里只替换 ``MainWindow._get_fast_diarizer``。
+    """
     data = dict(payload if payload is not None else _FAST_PAYLOAD)
 
-    def _fake_run(self, audio_path, num_speakers, timeout, extra_args=None):
-        args = list(extra_args or [])
-        if "--fast" not in args:       # 全量标注（快速失败后的回落）给正常结果
-            return {"spans": [[0.0, 4.0, "SPEAKER_00"]], "embeddings": {}}
-        calls["fast"] = {"wav": str(audio_path), "args": args, "timeout": timeout}
-        calls["spans_arg"] = args[args.index("--spans") + 1] if "--spans" in args else ""
-        return data
+    class _Client:
+        def fast_diarize(self, wav, turns, num_speakers=0, first_index=0,
+                         library=None, on_progress=None, threshold=0.0):
+            calls["fast"] = {"wav": str(wav), "turns": list(turns),
+                             "num_speakers": num_speakers,
+                             "first_index": first_index, "library": library}
+            calls["progress"] = on_progress
+            if on_progress is not None:
+                on_progress(1, 2)
+                on_progress(2, 2)
+            if boom is not None:
+                raise RuntimeError(boom)
+            return data
 
-    monkeypatch.setattr(appmod.MainWindow, "_run_diarizer_subprocess", _fake_run)
+        def close(self):
+            calls["closed"] = True
+
+    monkeypatch.setattr(appmod.MainWindow, "_get_fast_diarizer",
+                        lambda self: _Client())
 
     def _fake_assign(segs, spans_):
         for seg in segs:
@@ -2332,7 +2364,7 @@ def test_fast_identify_names_applied_before_export(
     """
     exports, export_threads, calls, statuses = [], [], {}, []
     monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_fast_subprocess(monkeypatch, calls)
+    _fake_fast_diarizer(monkeypatch, calls)
     win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken",
                                        fast_diarize=True)
     added = {}
@@ -2369,8 +2401,9 @@ def test_fast_identify_names_applied_before_export(
     assert recorder.store.display_name("SPEAKER_00") == "Peter Ren"
     # ③ 簇向量入库（下次开会更容易认出来）
     assert added.get("Peter Ren") and added.get("saved")
-    # 传参正确：--fast + 回合文件 + first-index
-    assert "--fast" in calls["fast"]["args"] and calls["spans_arg"]
+    # 传参正确：回合列表 + 起始编号（新标签不与已有 SPEAKER_xx 撞车）
+    assert calls["fast"]["turns"], "要把发言回合传给快速分人"
+    assert calls["fast"]["first_index"] == 0
     # 状态栏提示「快速识别中」与结果
     assert any("快速识别发言人" in m for m in statuses), statuses
     assert any("认出熟人" in m for m in statuses), statuses
@@ -2401,7 +2434,7 @@ def test_fast_identify_failure_falls_back_to_full_diarize(
     exports, export_threads, calls, diarized = [], [], {}, []
     monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
     _fake_diarize_tools(monkeypatch, calls)
-    _fake_fast_subprocess(monkeypatch, calls, payload={"spans": [], "names": {}})
+    _fake_fast_diarizer(monkeypatch, calls, payload={"spans": [], "names": {}})
     win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken",
                                        fast_diarize=True)
 
@@ -2728,3 +2761,237 @@ def test_tray_label_action_is_wired_to_meeting_picker(win, tmp_path, monkeypatch
                         staticmethod(lambda *a, **k: (picked.append(list(a[3])) or a[3][0], True)))
     win.tray_label_action.trigger()
     assert picked and len(picked[0]) == 2              # 走了选择会议那一条路
+
+
+# ---------------------------------------------------------------------------
+# 复核发言人：默认跑「快速分人」（回合级声纹），不再动 0.5~1.5 倍时长的全量 pyannote
+# ---------------------------------------------------------------------------
+
+def _unlabeled_store() -> TranscriptStore:
+    store = TranscriptStore()
+    for i in range(3):
+        seg = store.add(i * 5.0, i * 5.0 + 3.0, f"line {i}", lang="en")
+        store.update(seg.seq, speaker="")
+    return store
+
+
+def _fast_payload(**kw) -> dict:
+    data = {"spans": [[0.0, 6.0, "SPEAKER_00"], [7.0, 15.0, "SPEAKER_01"]],
+            "names": {"SPEAKER_01": "Ciel Wang"}, "scores": {"SPEAKER_01": 0.83},
+            "counts": {"SPEAKER_00": 1, "SPEAKER_01": 2},
+            "embeddings": {"SPEAKER_00": [0.1] * 8, "SPEAKER_01": [0.2] * 8},
+            "elapsed": 9.2}
+    data.update(kw)
+    return data
+
+
+def _install_fast_label_doubles(monkeypatch, tmp_path, payload=None, boom=None):
+    """假「快速分人」客户端 + 假 assign（真模型/真音频都不碰）。"""
+    wav = _write_wav(tmp_path)
+    store = _unlabeled_store()
+    win_store = store
+    calls = {}
+
+    class _Client:
+        def fast_diarize(self, audio, turns, num_speakers=0, first_index=0,
+                         library=None, on_progress=None, threshold=0.0):
+            calls.update(wav=str(audio), turns=list(turns), first_index=first_index)
+            if on_progress is not None:
+                on_progress(1, 2)
+                on_progress(2, 2)
+            if boom:
+                raise RuntimeError(boom)
+            return dict(payload if payload is not None else _fast_payload())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(appmod.MainWindow, "_get_fast_diarizer", lambda self: _Client())
+
+    def _assign(segs, spans_):
+        for seg in segs:
+            best, overlap = "", 0.0
+            for s, e, label in spans_:
+                got = max(0.0, min(seg.end, e) - max(seg.start, s))
+                if got > overlap:
+                    best, overlap = label, got
+            if best:
+                seg.speaker = best
+        return segs
+
+    monkeypatch.setattr(appmod, "assign_speakers", _assign)
+    monkeypatch.setattr(appmod.MainWindow, "_audio_for_store", lambda self, s: wav)
+    return win_store, wav, calls
+
+
+def test_label_speakers_runs_fast_path_then_opens_panel(win, qapp, monkeypatch, tmp_path):
+    """没有声纹标签的场次：点「复核发言人」先跑快速分人（秒级），出结果自动弹面板。"""
+    store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path)
+    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
+    win._last_session = {"store": store, "title": "今天的会", "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+    win._resolve_store_for_labeling = lambda: store
+    statuses, diarized = [], []
+    win.bridge.status.connect(statuses.append)
+    win.bridge.diarized.connect(lambda ok, msg: diarized.append((ok, msg)))
+
+    win._label_speakers()
+
+    assert _pump_until(qapp, lambda: bool(diarized), timeout=10.0), "快速分人没跑完"
+    assert diarized[0][0] is True
+    # 名字落进 store（认出的熟人直接带真名），标签也回填了
+    assert store.display_name("SPEAKER_01") == "Ciel Wang"
+    assert {s.speaker for s in store.segments()} == {"SPEAKER_00", "SPEAKER_01"}
+    # 状态栏有进度（不是干等）
+    assert any("已算" in m for m in statuses), statuses
+    # 完成后自动弹复核面板
+    assert _pump_until(qapp, lambda: bool(appmod.SpeakerLabelDialog.instances), timeout=5.0)
+
+
+def test_label_speakers_fast_failure_offers_slow_or_manual(win, qapp, monkeypatch, tmp_path):
+    """快速分人失败（没 token / 模型不可用）→ 才问要不要跑全量精修，默认「否」。"""
+    store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path, boom="没有声纹模型")
+    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+    win._resolve_store_for_labeling = lambda: store
+    asked = []
+    monkeypatch.setattr(appmod.QMessageBox, "question",
+                        staticmethod(lambda *a, **k: asked.append(a[2])
+                                     or appmod.QMessageBox.StandardButton.No))
+    manual = []
+    monkeypatch.setattr(appmod.MainWindow, "_label_segments_by_hand",
+                        lambda self, s: manual.append(s))
+    slow = []
+    monkeypatch.setattr(appmod.MainWindow, "_run_label_job",
+                        lambda self, *a, **k: slow.append(a))
+
+    win._label_speakers()
+
+    assert _pump_until(qapp, lambda: bool(asked), timeout=10.0), "失败后没问用户"
+    assert "全量精修" in asked[0] and "0.5~1.5 倍" in asked[0]   # 把「很慢」说清楚
+    assert not slow, "默认应选否，不该自己跑全量精修"
+    assert _pump_until(qapp, lambda: bool(manual), timeout=5.0)  # 退回逐句手工标注
+
+
+def test_label_speakers_fast_failure_can_choose_slow(win, qapp, monkeypatch, tmp_path):
+    """用户在兜底提问里选「是」→ 才跑全量 pyannote 精修。"""
+    store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path, boom="模型不可用")
+    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+    win._resolve_store_for_labeling = lambda: store
+    monkeypatch.setattr(appmod.QMessageBox, "question",
+                        staticmethod(lambda *a, **k: appmod.QMessageBox.StandardButton.Yes))
+    slow = []
+    monkeypatch.setattr(appmod.MainWindow, "_run_label_job",
+                        lambda self, *a, **k: slow.append(a))
+
+    win._label_speakers()
+
+    assert _pump_until(qapp, lambda: bool(slow), timeout=10.0)
+    assert slow[0][1] is store and slow[0][0] == wav
+
+
+def test_rename_reexport_is_local_and_costs_no_tokens(win, qapp, monkeypatch, tmp_path):
+    """复核面板保存后重导：只本地重写逐字稿 + 改纪要里的人名，不再调 LLM（省 token）。"""
+    store = TranscriptStore()
+    seg = store.add(1.0, 3.0, "hello", lang="en")
+    store.update(seg.seq, speaker="SPEAKER_00")
+    win._last_session = {"store": store, "title": "周会", "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+    win.settings = dataclasses.replace(win.settings, reexport_minutes_llm=False)
+    exports = []
+    monkeypatch.setattr(appmod, "export_all",
+                        lambda *a, **k: exports.append(a) or (Path("t.md"), Path("m.docx")))
+
+    def _no_llm(*a, **k):
+        raise AssertionError("改名不该再构造翻译/纪要客户端（要花 token）")
+
+    monkeypatch.setattr(appmod, "Translator", _no_llm)
+
+    win._apply_label_names({"SPEAKER_00": "张总"})
+
+    # 本地重写在后台线程里做：等逐字稿落盘
+    out = tmp_path / "会议记录" / f"{datetime.now():%Y-%m-%d}_{datetime.now():%H%M}_周会"
+    assert _pump_until(qapp, lambda: any(out.glob("逐字稿.md")) or bool(list(
+        (tmp_path / "会议记录").glob("*/逐字稿.md"))), timeout=10.0), "逐字稿没重写出来"
+    assert not exports, "改名重导不该走 export_all（会调 LLM 生成纪要）"
+
+
+def test_rename_reexport_can_opt_in_to_llm_minutes(win, qapp, monkeypatch, tmp_path):
+    """REEXPORT_MINUTES_LLM=true：用户显式要求时才重新调 LLM 生成纪要。"""
+    store = TranscriptStore()
+    seg = store.add(1.0, 3.0, "hello", lang="en")
+    store.update(seg.seq, speaker="SPEAKER_00")
+    win._last_session = {"store": store, "title": "周会", "started_at": datetime.now(),
+                         "recorder": None, "translator": object()}
+    win.settings = dataclasses.replace(win.settings, reexport_minutes_llm=True)
+    exports = []
+    monkeypatch.setattr(appmod, "export_all",
+                        lambda *a, **k: exports.append(a) or (Path("t.md"), Path("m.docx")))
+
+    win._apply_label_names({"SPEAKER_00": "张总"})
+    assert _pump_until(qapp, lambda: bool(exports), timeout=10.0)
+
+
+def test_fast_diarize_store_persists_vectors_for_panel_and_learning(
+        win, monkeypatch, tmp_path):
+    """快速分人要留下向量：复核面板靠它给建议、用户起名时靠它把声音学进声纹库。
+
+    （回归：只回填名字不回填向量时，面板里没认出来的人永远学不进库。）
+    """
+    store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path)
+    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+
+    result = win._fast_diarize_store(wav, store)
+
+    assert result and result["named"] == 1
+    assert "SPEAKER_00" in store.voice_vectors and "SPEAKER_01" in store.voice_vectors
+    assert win._pending_vectors.get("SPEAKER_00") is not None
+
+
+def test_fast_label_worker_crash_restores_button_and_reports(win, qapp, monkeypatch, tmp_path):
+    """分人线程里冒出任何异常：按钮要回到可用状态 + 发出失败信号（不能卡在「分人中…」）。"""
+    store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path)
+    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+
+    def _boom(*a, **k):
+        raise ValueError("向量维度不对")
+
+    monkeypatch.setattr(appmod.MainWindow, "_fast_diarize_store", _boom)
+    failed, diarized = [], []
+    win.bridge.fast_label_failed.connect(failed.append)
+    win.bridge.diarized.connect(lambda ok, msg: diarized.append((ok, msg)))
+    # 失败信号会弹「要不要全量精修」：打桩成「否」+ 手工标注也打桩
+    monkeypatch.setattr(appmod.QMessageBox, "question",
+                        staticmethod(lambda *a, **k: appmod.QMessageBox.StandardButton.No))
+    monkeypatch.setattr(appmod.MainWindow, "_label_segments_by_hand", lambda self, s: None)
+
+    win._run_fast_label_job(wav, store)
+
+    assert _pump_until(qapp, lambda: bool(failed), timeout=10.0)
+    assert "向量维度不对" in failed[0]
+    assert win.label_btn.isEnabled() and win.label_btn.text() == "复核发言人"
+    assert not diarized
+
+
+def test_current_store_follows_the_chosen_meeting(win, tmp_path):
+    """选了历史会议复核时，_current_store 必须指向那场（不能还指着刚录完那场）。"""
+    rec_store = TranscriptStore()
+    rec_store.add(1.0, 2.0, "recorded", lang="en")
+    win.recorder = type("R", (), {"store": rec_store})()
+    hist_store = TranscriptStore()
+    hist_store.add(1.0, 2.0, "historical", lang="en")
+
+    win._last_session = {"store": hist_store, "title": "历史", "started_at": None,
+                         "recorder": None, "translator": None}
+    assert win._current_store() is hist_store
+
+    # 没有 _last_session 时回落到 recorder（录音中的场景）
+    win._last_session = None
+    assert win._current_store() is rec_store

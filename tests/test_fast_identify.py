@@ -139,3 +139,27 @@ def test_classify_from_real_transcript_store():
                      library=FakeLibrary({"张总": a}), first_index=0)
     assert sorted(found.names.values()) == ["张总"]
     assert found.speakers == 2
+
+
+# ---------------------------------------------------------------------------
+# num_speakers（用户填的「有几个人」）：簇数上限，不能反而把一个人拆开
+# ---------------------------------------------------------------------------
+
+def test_agglomerate_max_clusters_is_a_hard_cap():
+    from meeting_bot.fast_identify import agglomerate
+
+    # 4 个互相正交的方向：阈值再松也合不到 2 个以下 —— 给了上限就必须硬合并
+    vecs = [np.array(v, dtype=np.float32) for v in
+            ([1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1])]
+    labels = agglomerate(vecs, threshold=0.62, max_clusters=2)
+    assert len(set(labels)) == 2, f"给了 2 个人就该只有 2 簇：{labels}"
+
+
+def test_agglomerate_within_cap_still_uses_threshold():
+    from meeting_bot.fast_identify import agglomerate
+
+    # 4 个完全相同的方向：没给上限时当然并成 1 簇
+    same = [np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32) for _ in range(4)]
+    assert len(set(agglomerate(same, threshold=0.62))) == 1
+    # 给了上限 2：簇数降到 2 以内之后回到阈值判断 —— 不会把同一个人硬拆成两簇
+    assert len(set(agglomerate(same, threshold=0.62, max_clusters=2))) == 1

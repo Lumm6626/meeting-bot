@@ -138,8 +138,8 @@ def _match(library, vector, threshold: float) -> tuple[str, float]:
     return name, score
 
 
-def agglomerate(vectors: list[np.ndarray], threshold: float = CLUSTER_THRESHOLD
-                ) -> list[int]:
+def agglomerate(vectors: list[np.ndarray], threshold: float = CLUSTER_THRESHOLD,
+                max_clusters: int = 0) -> list[int]:
     """凝聚聚类（质心 + 平均连接近似），返回每个向量的簇号（0 起，按首次出现排序）。
 
     为什么不用在线贪心：贪心的质心会随「先遇到的向量」漂移，实测把一个 50 分钟的
@@ -147,12 +147,17 @@ def agglomerate(vectors: list[np.ndarray], threshold: float = CLUSTER_THRESHOLD
     （average linkage 的质心近似）后，同一批音频稳定得到 6~9 簇，与参会人数吻合。
 
     矩阵化计算：每轮 k×k 相似度一次算完，200 段规模 ≈ 毫秒级/轮。
+
+    ``max_clusters``（>0）：**簇数上限**。已知本场有几个人（用户填的「有 3 个人」）
+    时：簇数还超过它 → 不管阈值，强制合并最像的两个；已降到它以内 → 回到阈值判断
+    （够像才继续并，不会把一个说话人硬拆成两个）。
     """
     if not vectors:
         return []
     centroids = [np.asarray(v, dtype=np.float32) for v in vectors]
     members = [[i] for i in range(len(vectors))]
     weights = [1] * len(vectors)
+    cap = max(0, int(max_clusters or 0))
     while len(centroids) > 1:
         matrix = np.stack(centroids)
         norms = np.linalg.norm(matrix, axis=1, keepdims=True)
@@ -161,7 +166,9 @@ def agglomerate(vectors: list[np.ndarray], threshold: float = CLUSTER_THRESHOLD
         np.fill_diagonal(sim, -1.0)
         flat = int(np.argmax(sim))
         i, j = divmod(flat, len(centroids))
-        if float(sim[i, j]) < threshold:
+        # 超过上限：不管阈值，强制合并（用户说只有 N 个人就只要 N 个）；
+        # 已在上限以内：按阈值走（不够像就不并）
+        if not (cap and len(centroids) > cap) and float(sim[i, j]) < threshold:
             break
         total = weights[i] + weights[j]
         merged = (centroids[i] * weights[i] + centroids[j] * weights[j]) / total
@@ -224,7 +231,8 @@ def classify(windows: list[tuple[int, float, float]], vectors: list,
              first_index: int = 0,
              cluster_threshold: float = CLUSTER_THRESHOLD,
              known_threshold: float = SEGMENT_KNOWN_THRESHOLD,
-             cluster_known_threshold: float = CLUSTER_KNOWN_THRESHOLD
+             cluster_known_threshold: float = CLUSTER_KNOWN_THRESHOLD,
+             num_speakers: int = 0
              ) -> IdentifyResult:
     """把「每段声纹向量」聚成说话人，并尽量贴上学过的名字。
 
@@ -232,7 +240,8 @@ def classify(windows: list[tuple[int, float, float]], vectors: list,
     ``vectors``：与 windows 一一对应的声纹向量（可为 None / 空，跳过即可）；
     ``turns``：``build_turns`` 的输出（用来给**没采样到**的回合补标签）；
     ``library``：``VoiceprintLibrary`` 或任何有 ``match(vector, threshold=)`` 的对象；
-    ``first_index``：新分配的 SPEAKER_xx 起始编号（避免与录制中已有的标签撞车）。
+    ``first_index``：新分配的 SPEAKER_xx 起始编号（避免与录制中已有的标签撞车）；
+    ``num_speakers``：已知本场有几个人（>0 时簇数降到它就不再合并）。
 
     返回 :class:`IdentifyResult`：每个回合一条 span（同一个人相邻回合合并），
     加上「标签 → 姓名」的名字表 + 置信度 + 每簇平均向量（供声纹学习）。
@@ -253,7 +262,8 @@ def classify(windows: list[tuple[int, float, float]], vectors: list,
     if not entries:
         return result
     labels = agglomerate([vec for _idx, vec in entries],
-                         threshold=float(cluster_threshold))
+                         threshold=float(cluster_threshold),
+                         max_clusters=max(0, int(num_speakers or 0)))
     clusters: list[dict] = []
     for (idx, vec), cluster_no in zip(entries, labels):
         while len(clusters) <= cluster_no:
