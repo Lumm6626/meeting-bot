@@ -405,3 +405,15 @@ def test_dialog_failure_text_lands_on_the_clicked_speaker_only(tmp_path):
     assert "播放失败" in dlg._hints["SPEAKER_01"].text()
     assert "卡住" in dlg._hints["SPEAKER_01"].text()
     assert sum(1 for w in dlg.findChildren(QLabel) if "卡住" in w.text()) == 1
+
+
+def test_dialog_explains_when_recording_is_unreadable(tmp_path):
+    """有录音文件却一段都读不出来：面板要写明原因，不能默默没有试听按钮。"""
+    from PyQt6.QtWidgets import QLabel
+
+    bad = tmp_path / "truncated.wav"
+    bad.write_bytes(b"\x00\x01\x02\x03" * 64)          # 不是能读的 wav
+    dlg = SpeakerLabelDialog([_speaker(clips=[(1.0, 4.0)])],
+                             clip_source=str(bad), player=_FakePlayer())
+    assert _play_button(dlg) == []
+    assert any("录音文件读不出来" in w.text() for w in dlg.findChildren(QLabel))

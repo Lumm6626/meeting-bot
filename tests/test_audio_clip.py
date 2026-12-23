@@ -811,3 +811,58 @@ def test_stop_warns_when_winsound_cannot_be_stopped(monkeypatch, caplog):
         player.stop()
     assert "停播失败" in caplog.text
     player.close()
+
+
+# ---------------------------------------------------------------------------
+# 头没写完的录音（进程被硬杀过）：音频是好的，不能因为头里缺两个数字就「不能试听」
+# （2026-12-15 那场崩溃的录音就是这样，复核发言人里没有 ▶ 按钮）
+# ---------------------------------------------------------------------------
+
+def _write_unfinalized_wav(path, seconds: float = 6.0, rate: int = 16000):
+    """写一个「头没回填」的 wav：data 长度=0、RIFF 长度=8，但音频数据是完整的。"""
+    normal = _write_wav(path, seconds=seconds, rate=rate)
+    raw = bytearray(normal.read_bytes())
+    raw[4:8] = (8).to_bytes(4, "little")            # RIFF 长度没回填
+    data_at = raw.find(b"data")
+    raw[data_at + 4:data_at + 8] = (0).to_bytes(4, "little")   # data 长度没回填
+    path.write_bytes(bytes(raw))
+    return path
+
+
+def test_read_pcm_recovers_unfinalized_wav_header(tmp_path):
+    """头没写完的 wav：read_pcm 照样能读出切片（顺手把长度补齐）。"""
+    import wave as _wave
+
+    from meeting_bot.audio_clip import _scan_wav_header
+
+    path = _write_unfinalized_wav(tmp_path / "broken.wav", seconds=6.0)
+    with pytest.raises(_wave.Error):
+        _wave.open(str(path), "rb")                  # 确认它确实是坏的
+
+    pcm = read_pcm(path, Clip(start=1.0, end=3.0))
+    assert pcm is not None, "头坏了的录音也要能试听"
+    assert pcm.rate == 16000 and pcm.channels == 1
+    assert pcm.seconds == pytest.approx(2.0, abs=0.02)
+    assert pcm.loudness > SILENCE_RMS                # 真的是那段有声音的音频
+
+    info = _scan_wav_header(path)
+    assert not info or info["declared"] > 0, "读完应当把长度补齐，别让它一直是坏文件"
+    with _wave.open(str(path), "rb") as w:           # 修好之后 wave 也能开了
+        assert w.getnframes() / w.getframerate() == pytest.approx(6.0, abs=0.05)
+
+
+def test_read_pcm_falls_back_to_raw_when_header_cannot_be_repaired(tmp_path, monkeypatch):
+    """文件只读 / 修不了：仍然按偏移直接读 PCM（绝不能因为修不了就放弃试听）。"""
+    from meeting_bot import audio_clip as ac
+
+    path = _write_unfinalized_wav(tmp_path / "readonly.wav", seconds=6.0)
+    monkeypatch.setattr(ac, "_repair_wav_header", lambda p, i: False)
+    pcm = read_pcm(path, Clip(start=2.0, end=4.0))
+    assert pcm is not None and pcm.seconds == pytest.approx(2.0, abs=0.02)
+
+
+def test_read_pcm_still_rejects_real_garbage(tmp_path):
+    """真不是 wav（乱字节）还是 None —— 兜底不能变成「什么都当音频读」。"""
+    bad = tmp_path / "garbage.wav"
+    bad.write_bytes(b"\x00\x01\x02\x03" * 64)
+    assert read_pcm(bad, Clip(0.0, 1.0)) is None

@@ -35,7 +35,8 @@ for raw in sys.stdin:
         continue
     print(json.dumps({"id": rid, "stage": "load"}), flush=True)
     print(json.dumps({"id": rid, "progress": [1, 2]}), flush=True)
-    time.sleep(0.6)                          # 让「进度节流」有东西可测
+    if wav.endswith("slow.wav"):
+        time.sleep(0.6)                      # 让「进度节流」有东西可测
     print(json.dumps({"id": rid, "progress": [2, 2]}), flush=True)
     print(json.dumps({"id": rid, "ok": True, "spans": [[0.0, 2.0, "SPEAKER_00"]],
                       "names": {"SPEAKER_00": "张总"}, "scores": {}, "counts": {},
@@ -63,7 +64,7 @@ def test_fast_diarize_round_trip_with_progress(tmp_path):
     client = FastDiarizer(spawn=_spawn(tmp_path))
     progress = []
     try:
-        res = client.fast_diarize(tmp_path / "meeting.wav", [(0.0, 2.0), (3.0, 5.0)],
+        res = client.fast_diarize(tmp_path / "slow.wav", [(0.0, 2.0), (3.0, 5.0)],
                                   num_speakers=2, first_index=3,
                                   library={"张总": [[1.0, 0.0]]},
                                   on_progress=lambda d, t: progress.append((d, t)))
@@ -71,7 +72,7 @@ def test_fast_diarize_round_trip_with_progress(tmp_path):
         client.close()
     assert res["ok"] and res["names"] == {"SPEAKER_00": "张总"}
     assert res["spans"] == [[0.0, 2.0, "SPEAKER_00"]]
-    assert res["echo"].endswith("meeting.wav")      # 请求真的发过去了
+    assert res["echo"].endswith("slow.wav")         # 请求真的发过去了
     assert progress and progress[-1] == (2, 2)
 
 
@@ -90,7 +91,8 @@ def test_client_restarts_dead_worker_on_next_request(tmp_path):
 
 def test_client_reports_timeout_and_restarts(tmp_path):
     """子进程卡住不响应：按超时报错（不能永远等），下次请求重启新进程。"""
-    client = FastDiarizer(spawn=_spawn(tmp_path), timeout=0.6)
+    # 超时给 1.2 秒：机器很忙时子进程启动 + 响应也要几百毫秒，留足余量（不然偶发假失败）
+    client = FastDiarizer(spawn=_spawn(tmp_path), timeout=1.2)
     try:
         with pytest.raises(DiarizeWorkerError) as e:
             client.fast_diarize("hang.wav", [(0.0, 1.0)])

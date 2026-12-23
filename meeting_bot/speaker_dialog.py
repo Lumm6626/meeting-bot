@@ -72,6 +72,7 @@ class SpeakerLabelDialog(QDialog):
         self._clip_pcm: dict[str, PcmClip] = {}
         self._clip_windows: dict[str, Clip] = {}
         self._silent_labels: set[str] = set()
+        self._unreadable = False          # 有录音文件但一段都读不出来（文件坏了 / 截断）
         self._load_clips(speakers)
         self._inputs: dict[str, QComboBox] = {}
         self._hints: dict[str, QLabel] = {}
@@ -94,6 +95,12 @@ class SpeakerLabelDialog(QDialog):
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #8B93A7; font-size: 9pt;")
         root.addWidget(tip)
+        if getattr(self, "_unreadable", False):
+            warn = QLabel("⚠ 本场的录音文件读不出来（可能没写完 / 损坏），所以没有「▶ 听一段」；"
+                          "名字照样可以填，保存后逐字稿会更新")
+            warn.setWordWrap(True)
+            warn.setStyleSheet("color: #E0A458; font-size: 9pt;")
+            root.addWidget(warn)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -215,6 +222,7 @@ class SpeakerLabelDialog(QDialog):
         """
         if not self._clip_source:
             return
+        any_readable = False
         for sp in speakers:
             label = str(sp.get("label", ""))
             windows = candidate_windows(sp.get("clips") or [])
@@ -227,6 +235,7 @@ class SpeakerLabelDialog(QDialog):
                 if pcm is None:
                     continue
                 readable = True
+                any_readable = True
                 loudness = pcm.loudness
                 best = max(best, loudness)
                 if loudness >= SILENCE_RMS:
@@ -237,6 +246,11 @@ class SpeakerLabelDialog(QDialog):
                 self._silent_labels.add(label)
                 logger.warning("试听切片几乎没声音，不给播放按钮：%s（最响 %.4f，%d 个候选）",
                                label, best, len(windows))
+        if not any_readable:
+            # 有录音文件、但一段都读不出来：告诉用户为什么没有试听按钮（别默默消失）
+            self._unreadable = True
+            logger.error("本场录音读不出任何切片（文件坏了 / 被截断 / 不是 16bit PCM）：%s",
+                         self._clip_source)
 
     def _add_audition(self, sp: dict, lay: QVBoxLayout, label: str) -> None:
         """给一张卡加「▶ 听一段」：从本场录音取一段该说话人的语音放出来。"""

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import logging
 import math
+import struct
 import sys
 import tempfile
 import threading
@@ -208,31 +209,145 @@ def pick_window(spans, max_seconds: float = CLIP_MAX_SECONDS,
     return candidates[0] if candidates else None
 
 
+def _scan_wav_header(path: Path) -> dict | None:
+    """扫 WAV 头（不经过 ``wave`` 模块）：返回 rate / channels / bits / data_offset。
+
+    为什么不用 ``wave.open``：录音写入用的是 libsndfile，它要到 ``close()`` 才把
+    RIFF 与 data 的长度回填。**进程被硬杀**（段错误 / 断电 / 强杀进程）时来不及回填，
+    头里就写着 ``data size = 0``、``RIFF size = 8`` —— ``wave.open`` 直接抛
+    「fmt chunk and/or data chunk missing」，可后面几十 MB 音频其实完好
+    （2026-12-15 那场崩溃的录音就是这样：复核发言人里没有试听按钮，
+    因为 ``read_pcm`` 读不出来）。
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return None
+    if len(head) < 12 or head[:4] not in (b"RIFF", b"RF64") or head[8:12] != b"WAVE":
+        return None
+    fmt_at = head.find(b"fmt ")
+    if fmt_at < 0 or fmt_at + 24 > len(head):
+        return None
+    try:
+        _tag, channels, rate, _bytes_per_sec, _align, bits = struct.unpack(
+            "<HHIIHH", head[fmt_at + 8:fmt_at + 24])
+    except struct.error:
+        return None
+    data_at = head.find(b"data")
+    if data_at < 0:
+        data_offset = fmt_at + 24          # 没有 data 块头：把 fmt 之后当裸 PCM
+        declared = 0
+    else:
+        data_offset = data_at + 8
+        try:
+            declared = struct.unpack("<I", head[data_at + 4:data_at + 8])[0]
+        except struct.error:
+            declared = 0
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    return {"rate": int(rate), "channels": int(channels), "bits": int(bits),
+            "data_offset": int(data_offset), "declared": int(declared), "size": int(size)}
+
+
+def _header_is_broken(info: dict) -> bool:
+    """头里的长度没回填 / 明显不对（声明 0 或比文件实际还大）。"""
+    actual = info["size"] - info["data_offset"]
+    return actual > 0 and (info["declared"] <= 0 or info["declared"] > actual + 64)
+
+
+def _repair_wav_header(path: Path, info: dict) -> bool:
+    """把没写完的 WAV 头补齐（RIFF 长度 + data 长度），**就地修**；返回是否修了。
+
+    只是把「本来就在文件里的音频长度」写进了该写的两个字段，不动一个采样 ——
+    修完 python ``wave`` / 其它播放器都能正常打开这个录音。
+    """
+    actual = info["size"] - info["data_offset"]
+    if actual <= 0:
+        return False
+    try:
+        with open(path, "r+b") as fh:
+            fh.seek(4)
+            fh.write(struct.pack("<I", min(0xFFFFFFFF, info["size"] - 8)))
+            fh.seek(info["data_offset"] - 4)
+            fh.write(struct.pack("<I", min(0xFFFFFFFF, actual)))
+    except (OSError, struct.error) as e:
+        logger.warning("修复 WAV 头失败（%s）：%s", e, path)
+        return False
+    logger.warning("录音 WAV 头没写完（上次进程被硬杀？），已就地补齐长度：%s", path)
+    return True
+
+
+def _read_pcm_raw(path: Path, info: dict, clip: Clip) -> PcmClip | None:
+    """绕开 wave 模块直接按偏移读 PCM（头坏了也能读）。"""
+    rate, channels, bits = info["rate"], info["channels"], info["bits"]
+    if bits != 16 or rate <= 0 or channels <= 0:
+        return None
+    frame_bytes = 2 * channels
+    total_frames = max(0, (info["size"] - info["data_offset"]) // frame_bytes)
+    first = max(0, int(clip.start * rate))
+    last = min(total_frames, int(clip.end * rate))
+    if last <= first:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(info["data_offset"] + first * frame_bytes)
+            frames = fh.read((last - first) * frame_bytes)
+    except OSError:
+        return None
+    if not frames:
+        return None
+    frames = frames[:len(frames) - len(frames) % frame_bytes]
+    if not frames:
+        return None
+    return PcmClip(data=frames, rate=rate, channels=channels)
+
+
 def read_pcm(src_wav: str | Path, clip: Clip) -> PcmClip | None:
     """把 ``clip`` 那段从 ``src_wav`` 读成内存里的 PCM（不写任何临时文件）。
 
     源文件不存在、不是 16bit PCM wav、或切片落在文件外 → None（调用方据此不显示
     试听按钮，而不是给一个点了没反应的按钮）。
+
+    头没写完的录音（进程被硬杀过）会自动兜底：先就地补齐长度，补不上就直接按偏移读
+    —— 音频明明是好的，只因为头里缺两个数字就把整场录音判成「不能试听」太冤。
     """
     src_path = Path(src_wav)
     if not src_path.is_file():
         return None
     try:
         with wave.open(str(src_path), "rb") as src:
-            rate = src.getframerate()
-            channels = src.getnchannels()
-            width = src.getsampwidth()
-            if width != 2 or rate <= 0:       # 只处理 16bit PCM（会议录音就是这个）
-                return None
-            total = src.getnframes()
-            first = max(0, int(clip.start * rate))
-            last = min(total, int(clip.end * rate))
-            if last <= first:
-                return None
-            src.setpos(first)
-            frames = src.readframes(last - first)
+            return _read_from_wave(src, clip)
     except (wave.Error, OSError, EOFError):
+        pass
+    info = _scan_wav_header(src_path)
+    if info is None:
         return None
+    if _header_is_broken(info) and _repair_wav_header(src_path, info):
+        try:
+            with wave.open(str(src_path), "rb") as src:
+                return _read_from_wave(src, clip)
+        except (wave.Error, OSError, EOFError):
+            pass
+    return _read_pcm_raw(src_path, info, clip)
+
+
+def _read_from_wave(src, clip: Clip) -> PcmClip | None:
+    """从已打开的 wave 文件读一段（16bit PCM 才要）。"""
+    rate = src.getframerate()
+    channels = src.getnchannels()
+    width = src.getsampwidth()
+    if width != 2 or rate <= 0:               # 只处理 16bit PCM（会议录音就是这个）
+        return None
+    total = src.getnframes()
+    first = max(0, int(clip.start * rate))
+    last = min(total, int(clip.end * rate))
+    if last <= first:
+        return None
+    src.setpos(first)
+    frames = src.readframes(last - first)
     if not frames:
         return None
     return PcmClip(data=frames, rate=rate, channels=channels)
