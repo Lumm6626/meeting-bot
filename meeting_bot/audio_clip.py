@@ -173,6 +173,27 @@ def pcm_loudness(data: bytes, rate: int = 16000, channels: int = 1,
         return pcm_rms(usable)
 
 
+def overlaps_any(window: Clip, spans, max_ratio: float = 0.15) -> bool:
+    """窗口里是否混进了**别人**的发言（重叠超过窗口长度的 ``max_ratio``）。
+
+    试听要听「这个人的音色」，片段里混进另一个人的声音就分不清是谁了。逐字稿里
+    每个人的语句时间都有 —— 挑窗口时避开别人的时间段，零成本。
+    """
+    total = window.seconds
+    if total <= 0.0 or not spans:
+        return False
+    covered = 0.0
+    for start, end in spans:
+        try:
+            lo = max(float(window.start), float(start))
+            hi = min(float(window.end), float(end))
+        except (TypeError, ValueError):
+            continue
+        if hi > lo:
+            covered += hi - lo
+    return covered > max_ratio * total
+
+
 def candidate_windows(spans, max_seconds: float = CLIP_MAX_SECONDS,
                       join_gap: float = SPAN_JOIN_GAP) -> list[Clip]:
     """把某人的语句区间拼成若干候选窗口，按「最适合听音色」排序（最长优先）。
@@ -351,6 +372,65 @@ def _read_from_wave(src, clip: Clip) -> PcmClip | None:
     if not frames:
         return None
     return PcmClip(data=frames, rate=rate, channels=channels)
+
+
+# 分轨文件名后缀（与混音 wav 同目录同名）：rec_x.wav → rec_x.loopback.wav / rec_x.mic.wav
+SIDE_TRACK_SUFFIXES = (("loopback", ".loopback.wav"), ("mic", ".mic.wav"))
+# 两路响度差多少倍才算「这一路明显是这个人在说」（2.0 ≈ 6 dB）
+TRACK_DOMINANCE = 2.0
+
+
+def find_tracks(src_wav: str | Path) -> dict[str, Path]:
+    """找混音 wav 旁边的分轨（``rec_x.wav`` → ``rec_x.loopback.wav`` / ``rec_x.mic.wav``）。
+
+    老录音没有分轨（只有混音）→ 返回空 dict，调用方照旧用混音（会有回声，见下）。
+    """
+    if not src_wav:
+        return {}
+    path = Path(src_wav)
+    out: dict[str, Path] = {}
+    for label, suffix in SIDE_TRACK_SUFFIXES:
+        try:
+            cand = path.with_suffix(suffix)
+        except ValueError:                    # 奇怪的路径（无后缀等）
+            continue
+        if cand.is_file():
+            out[label] = cand
+    return out
+
+
+def pick_clean_pcm(tracks: dict[str, Path], clip: Clip,
+                   dominance: float = TRACK_DOMINANCE) -> PcmClip | None:
+    """给一段窗口，从分轨里挑**这个说话人真正所在的那一路**（干净、没回声）。
+
+    为什么要挑：录音默认把「系统声音（远端）+ 麦克风（现场）」相加成混音。麦克风
+    会把它自己扬声器里放的远端声音又录一遍（延迟 30~40ms）→ 听感上是回声、像两个
+    人在说；现场多人时同一个片段里还会混进别人的声音 —— 听着就没法确认是谁。
+    分轨里这两路本来就是分开的：远端说话人的声音只在 loopback 那路（响、干净），
+    现场说话人只在 mic 那路（AGC 后同样响）。所以按响度挑那一路即可。
+
+    ``dominance``：最响那路要比第二响的那路至少响这么多倍才算「就是这个人」
+    （两路差不多响 = 同时有人说话/回声太近）→ 返回 None，调用方换下一个窗口。
+    """
+    if not tracks:
+        return None
+    measured: list[tuple[float, PcmClip]] = []
+    for _label, path in tracks.items():
+        pcm = read_pcm(path, clip)
+        if pcm is None or pcm.seconds <= 0.0:
+            continue
+        measured.append((pcm.loudness, pcm))
+    if not measured:
+        return None
+    measured.sort(key=lambda item: item[0], reverse=True)
+    best_loudness, best = measured[0]
+    if best_loudness < SILENCE_RMS:           # 哪一路都听不见
+        return None
+    if len(measured) > 1:
+        second = measured[1][0]
+        if second > 0 and best_loudness < dominance * second:
+            return None                       # 两路都在响：这个窗口不干净，换一段
+    return best
 
 
 def _load_winsound():

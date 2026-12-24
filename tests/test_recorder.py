@@ -3214,3 +3214,57 @@ def test_groq_primary_falls_back_to_deepgram_then_sensevoice(monkeypatch):
     assert r._asr_provider == "deepgram" and built[0] == "deepgram"
     assert [s.text for s in r.store.segments()] == ["deepgram line"]
     assert sum("备用云端识别" in m for m in statuses) == 1, statuses
+
+
+class FakeBothCapture(FakeCapture):
+    """both 模式假采集：每读一块就把两路分别喂给 side_sink（模拟真实采集层）。"""
+
+    source = "both"
+
+    def read(self, timeout=1.0):
+        chunk = super().read(timeout)
+        if chunk is None:
+            return None
+        sink = getattr(self, "side_sink", None)
+        if sink is not None:
+            sink("loopback", np.full(8000, 0.5, dtype=np.float32))
+            sink("mic", np.full(8000, 0.25, dtype=np.float32))
+        return np.full(8000, 0.75, dtype=np.float32)      # 混音 = 两路相加
+
+
+def test_save_audio_writes_side_tracks_for_both_source(tmp_path, monkeypatch):
+    """both 模式：除了混音，还各存一条「系统声音」「麦克风」分轨（试听要挑干净那一路）。"""
+    import soundfile as sf
+
+    monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
+    monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
+    r = Recorder(_audio_settings(tmp_path, save_audio=True),
+                 capture=FakeBothCapture(chunks=2), asr=FakeASR(), translator=None)
+
+    r.start("分轨会议")
+    r.stop()
+
+    tracks = r.track_paths
+    assert set(tracks) == {"loopback", "mic"}, f"应有两条分轨：{tracks}"
+    assert tracks["loopback"].name.endswith(".loopback.wav")
+    assert tracks["mic"].name.endswith(".mic.wav")
+    assert tracks["loopback"].parent == r.audio_path.parent
+    loop, sr = sf.read(str(tracks["loopback"]), dtype="float32")
+    mic, _ = sf.read(str(tracks["mic"]), dtype="float32")
+    assert sr == 16000 and abs(len(loop) / 16000 - 1.0) < 0.05
+    assert np.allclose(loop, 0.5, atol=0.01)      # 两路各是各的，不是混音
+    assert np.allclose(mic, 0.25, atol=0.01)
+    # 混音那条照旧（0.5 + 0.25）
+    mixed, _ = sf.read(str(r.audio_path), dtype="float32")
+    assert np.allclose(mixed, 0.75, atol=0.02)
+
+
+def test_single_source_recording_has_no_side_tracks(tmp_path, monkeypatch):
+    """单路录音（speaker / mic）没有分轨：track_paths 为空（试听直接用那条 wav）。"""
+    monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
+    monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
+    r = Recorder(_audio_settings(tmp_path, save_audio=True),
+                 capture=FakeCapture(chunks=2), asr=FakeASR(), translator=None)
+    r.start("单路会议")
+    r.stop()
+    assert r.audio_path is not None and r.track_paths == {}

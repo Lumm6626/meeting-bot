@@ -417,3 +417,79 @@ def test_dialog_explains_when_recording_is_unreadable(tmp_path):
                              clip_source=str(bad), player=_FakePlayer())
     assert _play_button(dlg) == []
     assert any("录音文件读不出来" in w.text() for w in dlg.findChildren(QLabel))
+
+
+# ---------------------------------------------------------------------------
+# 分轨（系统声音 / 麦克风）：混音里有回声+串音，试听要挑干净那一路
+# ---------------------------------------------------------------------------
+
+def _tone_file(path, level: int, seconds: float = 12.0, rate: int = 16000):
+    import math
+    import struct
+    import wave
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(
+            struct.pack("<h", int(level * math.sin(2 * math.pi * 220 * i / rate)))
+            for i in range(int(seconds * rate))))
+    return path
+
+
+def test_dialog_auditions_from_the_clean_track(tmp_path):
+    """有分轨时：远端说话人（只在 loopback 响）的试听切片取自 loopback，不带回声。"""
+    mix = _wav(tmp_path)                                     # 混音（8421 样本的嗡嗡声）
+    loop = _tone_file(tmp_path / "rec_x.loopback.wav", 12000)
+    mic = _tone_file(tmp_path / "rec_x.mic.wav", 400)        # 只录到一点回声
+    player = _FakePlayer()
+    dlg = SpeakerLabelDialog([_speaker(clips=[(1.0, 4.0)])],
+                             clip_source=str(mix), player=player,
+                             tracks={"loopback": str(loop), "mic": str(mic)})
+    assert len(_play_button(dlg)) == 1
+    pcm = dlg._clip_pcm["SPEAKER_00"]
+    assert pcm.loudness > 0.2, "载入的应当是 loopback 那一路（干净、响），不是混音/回声"
+    assert pcm.seconds == pytest.approx(3.0, abs=0.05)
+
+
+def test_dialog_prefers_the_other_track_for_in_room_speaker(tmp_path):
+    """现场说话人（mic 响、loopback 静）→ 切片取自 mic。"""
+    mix = _wav(tmp_path)
+    loop = _tone_file(tmp_path / "rec_x.loopback.wav", 200)
+    mic = _tone_file(tmp_path / "rec_x.mic.wav", 11000)
+    dlg = SpeakerLabelDialog([_speaker(clips=[(1.0, 4.0)])],
+                             clip_source=str(mix), player=_FakePlayer(),
+                             tracks={"loopback": str(loop), "mic": str(mic)})
+    pcm = dlg._clip_pcm["SPEAKER_00"]
+    assert pcm.loudness > 0.2
+
+
+def test_dialog_falls_back_to_mixed_when_no_clean_track_window(tmp_path):
+    """每段里两路都响（一直有人重叠）：仍退回混音（至少有声音可听，不给空面板）。"""
+    mix = _wav(tmp_path)
+    loop = _tone_file(tmp_path / "rec_x.loopback.wav", 9000)
+    mic = _tone_file(tmp_path / "rec_x.mic.wav", 8500)       # 差距不到 6dB → 不算干净
+    dlg = SpeakerLabelDialog([_speaker(clips=[(1.0, 4.0)])],
+                             clip_source=str(mix), player=_FakePlayer(),
+                             tracks={"loopback": str(loop), "mic": str(mic)})
+    assert len(_play_button(dlg)) == 1
+    assert "SPEAKER_00" in dlg._clip_pcm
+
+
+def test_dialog_avoids_windows_containing_other_speakers(tmp_path):
+    """挑试听片段要避开「别人的时间段」—— 否则片段里混着另一个人的声音，听着分不清是谁。"""
+    dlg = SpeakerLabelDialog([_speaker(
+        clips=[(0.0, 6.0), (20.0, 24.0)],
+        others=[(3.0, 6.0)],                  # 第一个窗口里有 3 秒是别人在说
+    )], clip_source=str(_wav(tmp_path, seconds=30.0)), player=_FakePlayer())
+    assert len(_play_button(dlg)) == 1
+    window = dlg._clip_windows["SPEAKER_00"]
+    assert window.start == 20.0, f"应当避开混进别人声音的窗口：{window}"
+
+
+def test_dialog_uses_overlapping_window_when_nothing_is_clean(tmp_path):
+    """整场都在抢话（每个候选窗口都混着别人）：还是得给一个能听的窗口，不能没有按钮。"""
+    dlg = SpeakerLabelDialog([_speaker(
+        clips=[(0.0, 6.0)], others=[(0.0, 6.0)],
+    )], clip_source=str(_wav(tmp_path)), player=_FakePlayer())
+    assert len(_play_button(dlg)) == 1

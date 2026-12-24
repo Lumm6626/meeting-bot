@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QFrame, QHBoxLayou
                              QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .audio_clip import ClipPlayer
+from .audio_clip import ClipPlayer, find_tracks
 from .capture import AudioCapture, CaptureError
 from .config import (PROJECT_ROOT, ConfigError, Settings, load_settings,
                      secrets_source)
@@ -2137,9 +2137,11 @@ class MainWindow(QMainWindow):
                 pass
 
         try:
+            tracks = {label: str(path) for label, path in find_tracks(audio).items()}
             data = self._get_fast_diarizer().fast_diarize(
                 Path(audio), turns, num_speakers=num_speakers,
-                first_index=first_index, library=library, on_progress=_progress)
+                first_index=first_index, library=library, on_progress=_progress,
+                tracks=tracks or None)
         except Exception as e:
             logger.warning("快速分人失败：%s", e)
             self.bridge.status.emit(f"[提示] 快速分人失败（不影响产物）：{e}")
@@ -2430,14 +2432,20 @@ class MainWindow(QMainWindow):
                 "span": f"{_fmt_hms(first)} → {_fmt_hms(last)}",
                 # 试听用：这个人说过的所有语句区间（面板自己挑最长的一段）
                 "clips": [(seg.start, seg.end) for seg in segs],
+                # 其他人的时间区间：挑试听片段时避开，免得听着混进别人的声音
+                "others": [(x.start, x.end) for x in store.segments()
+                           if x.speaker and x.speaker != sp.label],
             })
         audio = self._session_audio_path()
-        logger.info("复核发言人面板：%d 位发言人，试听源=%s",
-                    len(data), audio or "（无录音，不显示试听）")
+        tracks = self._session_tracks(audio)
+        logger.info("复核发言人面板：%d 位发言人，试听源=%s 分轨=%s",
+                    len(data), audio or "（无录音，不显示试听）",
+                    "/".join(sorted(tracks)) or "（无，用混音）")
         dlg = SpeakerLabelDialog(data, parent=self,
                                  known_names=self._voiceprints.people(),
                                  clip_source=audio or None,
-                                 player=self._clip_player)
+                                 player=self._clip_player,
+                                 tracks=tracks or None)
         try:
             accepted = dlg.exec()
         finally:
@@ -2476,6 +2484,21 @@ class MainWindow(QMainWindow):
             if wav is not None:
                 return str(wav)
         return ""
+
+    def _session_tracks(self, audio: str = "") -> dict[str, str]:
+        """本场录音的分轨（``{"loopback": ..., "mic": ...}``）；旧录音没有 → 空 dict。
+
+        混音里有回声（麦克风把扬声器里放的远端声音又录了一遍）和串音（现场多人），
+        试听要挑「这个说话人所在的那一路」才听得清 —— 见 audio_clip.pick_clean_pcm。
+        """
+        path = audio or self._session_audio_path()
+        if not path:
+            return {}
+        try:
+            return {label: str(track) for label, track in find_tracks(path).items()}
+        except Exception as e:
+            logger.warning("查找分轨失败：%s", e)
+            return {}
 
     def _seed_vectors(self, store) -> None:
         """本场内存向量优先；缺失的从会议日志的 voice 记录里补（历史会议也能学习）。"""

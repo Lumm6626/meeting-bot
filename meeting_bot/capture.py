@@ -11,12 +11,15 @@
 """
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
 
 import numpy as np
 import soundcard as sc
+
+logger = logging.getLogger(__name__)
 
 
 class CaptureError(Exception):
@@ -82,7 +85,15 @@ class AudioCapture:
     结束哨兵、``error`` / ``dropped_chunks`` 诊断字段）。
     """
 
-    def __init__(self, sample_rate: int = 16000, source: str = SOURCE_BOTH):
+    def __init__(self, sample_rate: int = 16000, source: str = SOURCE_BOTH,
+                 side_sink=None):
+        """``side_sink(label, chunk)``：both 模式下把两路**分别**再吐一份（可选）。
+
+        为什么要它：默认把「系统声音（远端）+ 麦克风（现场）」**相加**成一条混音，
+        麦克风会把它自己扬声器里放出来的远端声音又录一遍（延迟 ~30~40ms）→ 听感上
+        就是回声，一个人变成了两个人在说话；现场多人时还会在同一个片段里出现几个
+        人的声音。把两路各自另存一份（分轨），试听和声纹就都能挑干净的那一路。
+        """
         if source not in SOURCES:
             raise CaptureError(f"未知音频源：{source!r}（可选：{' / '.join(SOURCES)}）")
         self.sample_rate = sample_rate
@@ -110,6 +121,9 @@ class AudioCapture:
         # 麦克风路的自动增益（系统声音路不需要：已是满量程）
         self._mic_gain = _AutoGain()
         self._idle_reported: list[bool] = [False, False]
+        # 分轨回调（可选）：Recorder 用它把两路各自写一份 wav
+        self.side_sink = side_sink
+        self.side_error: Exception | None = None
 
         if source == SOURCE_MIC:
             try:
@@ -229,11 +243,24 @@ class AudioCapture:
                     chunk = self._as_chunk(data)
                     if label == "mic":
                         chunk = self._mic_gain.process(chunk)
+                    self._emit_side(label, chunk)
                     self._put(out, chunk)
         except Exception as e:
             self._set_error(e)
         finally:
             self._put_sentinel(out)
+
+    def _emit_side(self, label: str, chunk: np.ndarray) -> None:
+        """把这一路的声音另存一份（分轨）；失败不影响混音（分轨是增强项）。"""
+        sink = self.side_sink
+        if sink is None:
+            return
+        try:
+            sink(label, chunk)
+        except Exception as e:              # 分轨写失败不能把整场录音搞断（混音照旧）
+            if getattr(self, "side_error", None) is None:
+                self.side_error = e
+                logger.warning("分轨写入失败（%s）：本次只有混音，不影响录制", e)
 
     def _mix_run(self) -> None:
         """混合线程：两边各攒够一块就相加（clip），只剩一路就直通，都结束则投哨兵。"""

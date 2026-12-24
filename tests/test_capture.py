@@ -696,3 +696,51 @@ def test_both_mode_applies_gain_on_mic_side_only(monkeypatch):
         cap._side_queues[0].put(None)
         cap._side_queues[1].put(None)
         mixer.join(timeout=3.0)
+
+
+# ---------------------------------------------------------------------------
+# 分轨回调（side_sink）：both 模式下把两路各自再吐一份（试听/声纹要挑干净那一路）
+# ---------------------------------------------------------------------------
+
+def test_both_emits_each_side_to_side_sink(monkeypatch):
+    """两路分别回调：loopback 给 0.1、mic 给 0.2（各自独立，不是混合后的 0.3）。"""
+    _install_both_devices(
+        monkeypatch,
+        _FakeDevice(lambda: _ValueRecorder(0.1)),
+        _FakeDevice(lambda: _ValueRecorder(0.2)),
+    )
+    seen: dict[str, list] = {}
+    cap = AudioCapture(side_sink=lambda label, chunk: seen.setdefault(label, []).append(chunk))
+    cap.start()
+    try:
+        for _ in range(3):
+            assert cap.read(timeout=3.0) is not None
+    finally:
+        cap.stop()
+
+    assert set(seen) == {"loopback", "mic"}
+    assert np.allclose(seen["loopback"][0], 0.1)
+    assert np.allclose(seen["mic"][0], 0.2)      # 麦克风那路带 AGC，但 0.2 已够响不会被放大
+    assert cap.side_error is None
+
+
+def test_side_sink_failure_does_not_break_mixing(monkeypatch):
+    """分轨写失败（磁盘满/权限）：混音照旧，只记 side_error（不能把整场录音搞断）。"""
+    _install_both_devices(
+        monkeypatch,
+        _FakeDevice(lambda: _ValueRecorder(0.1)),
+        _FakeDevice(lambda: _ValueRecorder(0.2)),
+    )
+
+    def boom(label, chunk):
+        raise OSError("disk full")
+
+    cap = AudioCapture(side_sink=boom)
+    cap.start()
+    try:
+        chunk = cap.read(timeout=3.0)
+    finally:
+        cap.stop()
+    assert chunk is not None and np.allclose(chunk, 0.3 * MIX_GAIN)
+    assert isinstance(cap.side_error, OSError)
+    assert cap.error is None, "分轨失败不该被当成采集中断"

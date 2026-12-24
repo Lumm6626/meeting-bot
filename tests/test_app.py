@@ -173,14 +173,16 @@ def _fake_label_dialog(monkeypatch):
         instances: list[dict] = []
 
         def __init__(self, speakers, parent=None, known_names=(),
-                     clip_source=None, player=None):
+                     clip_source=None, player=None, tracks=None):
             self.speakers = speakers
             self.known = list(known_names)
             self.clip_source = clip_source     # 本场录音（试听用，可空）
+            self.tracks = dict(tracks or {})   # 分轨（系统声音 / 麦克风）
             self.names = {}
             FakeDialog.instances.append({"speakers": speakers,
                                         "known": list(known_names),
-                                        "clip_source": clip_source})
+                                        "clip_source": clip_source,
+                                        "tracks": dict(tracks or {})})
 
         def exec(self):
             return 0        # Rejected：默认不命名，具体用例可 monkeypatch 该行为
@@ -2328,10 +2330,11 @@ def _fake_fast_diarizer(monkeypatch, calls, payload=None, boom=None):
 
     class _Client:
         def fast_diarize(self, wav, turns, num_speakers=0, first_index=0,
-                         library=None, on_progress=None, threshold=0.0):
+                         library=None, on_progress=None, threshold=0.0, tracks=None):
             calls["fast"] = {"wav": str(wav), "turns": list(turns),
                              "num_speakers": num_speakers,
-                             "first_index": first_index, "library": library}
+                             "first_index": first_index, "library": library,
+                             "tracks": dict(tracks or {})}
             calls["progress"] = on_progress
             if on_progress is not None:
                 on_progress(1, 2)
@@ -2794,8 +2797,9 @@ def _install_fast_label_doubles(monkeypatch, tmp_path, payload=None, boom=None):
 
     class _Client:
         def fast_diarize(self, audio, turns, num_speakers=0, first_index=0,
-                         library=None, on_progress=None, threshold=0.0):
-            calls.update(wav=str(audio), turns=list(turns), first_index=first_index)
+                         library=None, on_progress=None, threshold=0.0, tracks=None):
+            calls.update(wav=str(audio), turns=list(turns), first_index=first_index,
+                         tracks=dict(tracks or {}))
             if on_progress is not None:
                 on_progress(1, 2)
                 on_progress(2, 2)
@@ -2995,3 +2999,53 @@ def test_current_store_follows_the_chosen_meeting(win, tmp_path):
     # 没有 _last_session 时回落到 recorder（录音中的场景）
     win._last_session = None
     assert win._current_store() is rec_store
+
+
+# ---------------------------------------------------------------------------
+# 分轨：试听/声纹挑干净的那一路（混音里有回声 + 串音）
+# ---------------------------------------------------------------------------
+
+def test_label_dialog_gets_side_tracks_for_clean_audition(win, tmp_path):
+    """复核面板要拿到分轨（loopback / mic）：混音里麦克风把扬声器的远端声音又录了一遍。"""
+    wav = tmp_path / "rec_20261223_100000.wav"
+    wav.write_bytes(b"RIFF" + b"\x00" * 40)
+    loop = tmp_path / "rec_20261223_100000.loopback.wav"
+    mic = tmp_path / "rec_20261223_100000.mic.wav"
+    loop.write_bytes(b"RIFF" + b"\x00" * 40)
+    mic.write_bytes(b"RIFF" + b"\x00" * 40)
+    store = TranscriptStore()
+    seg = store.add(1.0, 3.0, "hello", lang="en")
+    store.update(seg.seq, speaker="SPEAKER_00")
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": _DiarizableRecorder(wav), "translator": None}
+
+    win._open_label_dialog()
+
+    tracks = appmod.SpeakerLabelDialog.instances[-1]["tracks"]
+    assert tracks == {"loopback": str(loop), "mic": str(mic)}
+
+
+def test_session_tracks_empty_for_old_single_track_recording(win, tmp_path):
+    """老录音（只有混音）没有分轨 → 空 dict，试听照旧用混音。"""
+    wav = tmp_path / "rec_old.wav"
+    wav.write_bytes(b"RIFF" + b"\x00" * 40)
+    win._last_session = {"store": TranscriptStore(), "title": "t", "started_at": None,
+                         "recorder": _DiarizableRecorder(wav), "translator": None}
+    assert win._session_tracks() == {}
+
+
+def test_fast_diarize_passes_tracks_to_worker(win, monkeypatch, tmp_path):
+    """快速分人也要把分轨传下去：声纹窗口挑最响的那一路，避免回声/串音污染聚类。"""
+    wav = tmp_path / "rec_20261223_100000.wav"
+    wav.write_bytes(b"RIFF" + b"\x00" * 40)
+    loop = tmp_path / "rec_20261223_100000.loopback.wav"
+    loop.write_bytes(b"RIFF" + b"\x00" * 40)
+    store, _, calls = _install_fast_label_doubles(monkeypatch, tmp_path)
+    monkeypatch.setattr(appmod.MainWindow, "_audio_for_store", lambda self, s: wav)
+    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
+    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
+                         "recorder": None, "translator": None}
+
+    win._fast_diarize_store(wav, store)
+
+    assert calls.get("tracks") == {"loopback": str(loop)}

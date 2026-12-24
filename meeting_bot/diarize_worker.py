@@ -140,8 +140,24 @@ def _embed_windows(audio, sample_rate: int, windows, embed_batch,
     out: list = [None] * len(windows)
     if not windows:
         return out
-    audio_size = int(audio.size)
-    if audio_size <= 0 or sample_rate <= 0:
+    # ``audio`` 可以是单条数组（混音），也可以是 {轨道名: 数组}（分轨 + 混音）——
+    # 分轨时每个窗口挑**最响的那一路**：混音里麦克风把扬声器里放的远端声音又录了
+    # 一遍（回声），现场多人时还混着别人；分轨里这些是分开的。
+    if isinstance(audio, dict):
+        arrays = {}
+        for key, value in audio.items():
+            if value is None:
+                continue
+            arr = np.asarray(value, dtype=np.float32).ravel()
+            if arr.size:
+                arrays[str(key)] = arr
+    else:
+        arr = np.asarray(audio, dtype=np.float32).ravel()
+        arrays = {"mix": arr} if arr.size else {}
+    if not arrays or int(sample_rate) <= 0:
+        return out
+    audio_size = min(int(a.size) for a in arrays.values())
+    if audio_size <= 0:
         return out
     duration = audio_size / float(sample_rate)
     grouped: dict[float, tuple[list, list]] = {}
@@ -162,8 +178,18 @@ def _embed_windows(audio, sample_rate: int, windows, embed_batch,
         last = first + width
         if width <= 0 or last > audio_size:
             continue                      # 越界（理论上被上面的裁剪挡掉了）：跳过
+        best_piece, best_rms = None, -1.0
+        for arr in arrays.values():
+            piece = np.asarray(arr[first:last], dtype=np.float32)
+            if piece.size != width:
+                continue
+            rms = float(np.sqrt(float((piece * piece).mean())))
+            if rms > best_rms:
+                best_piece, best_rms = piece, rms
+        if best_piece is None:
+            continue
         entry = grouped.setdefault(bucket, ([], []))
-        entry[0].append(np.asarray(audio[first:last], dtype=np.float32))
+        entry[0].append(best_piece)
         entry[1].append(pos)
     total = sum(len(v[0]) for v in grouped.values())
     done = 0
@@ -246,7 +272,8 @@ class _JsonLibrary:
 def _fast_result(audio, sample_rate: int, turns: list[tuple[float, float]],
                  *, num_speakers: int = 0, first_index: int = 0,
                  threshold: float = 0.0, library=None, progress=None,
-                 embed_batch=None, token: str = "") -> dict:
+                 embed_batch=None, token: str = "", tracks: dict | None = None
+                 ) -> dict:
     """回合级声纹分人（一次性 CLI 与常驻模式共用）。返回可直接 JSON 化的 dict。"""
     from meeting_bot.fast_identify import classify, plan_windows
 
@@ -254,7 +281,15 @@ def _fast_result(audio, sample_rate: int, turns: list[tuple[float, float]],
     if embed_batch is None:
         from meeting_bot.voiceprints import _build_batch_embedder
         embed_batch = _build_batch_embedder(token or None)
-    vectors = _embed_windows(audio, sample_rate, windows, embed_batch, progress)
+    source = audio
+    if tracks:
+        # 分轨 + 混音一起给：每个窗口自动挑最响的那一路（分轨里没有回声/串音）
+        merged = {"mix": audio}
+        for label, arr in dict(tracks).items():
+            if arr is not None:
+                merged[str(label)] = arr
+        source = merged
+    vectors = _embed_windows(source, sample_rate, windows, embed_batch, progress)
     kwargs = {"first_index": max(0, int(first_index)),
               "num_speakers": max(0, int(num_speakers or 0))}
     if threshold and float(threshold) > 0:
@@ -339,6 +374,16 @@ def _serve() -> int:
             started = time.monotonic()
             wav = str(request.get("wav") or "")
             audio, sample_rate = _read_wav(wav)
+            tracks: dict = {}
+            for label, path in dict(request.get("tracks") or {}).items():
+                try:
+                    if not path or not Path(str(path)).is_file():
+                        continue
+                    arr, track_rate = _read_wav(str(path))
+                except Exception:
+                    continue
+                if int(track_rate) == int(sample_rate) and arr.size:
+                    tracks[str(label)] = arr
             turns = _clean_turns(request.get("turns"))
             if not turns:
                 duration = len(audio) / max(1, sample_rate)
@@ -355,7 +400,7 @@ def _serve() -> int:
                 num_speakers=int(request.get("num_speakers") or 0),
                 first_index=int(request.get("first_index") or 0),
                 threshold=float(request.get("threshold") or 0.0),
-                library=library, progress=progress)
+                library=library, progress=progress, tracks=tracks or None)
             payload["id"] = request_id
             payload["elapsed"] = round(time.monotonic() - started, 2)
             print(json.dumps(payload), flush=True)

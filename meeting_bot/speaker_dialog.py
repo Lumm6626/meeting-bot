@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import logging
 
+from pathlib import Path
+
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
                              QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from .audio_clip import (SILENCE_RMS, Clip, ClipPlayer, PcmClip,
-                         candidate_windows, read_pcm)
+                         candidate_windows, overlaps_any, pick_clean_pcm, read_pcm)
 
 logger = logging.getLogger(__name__)
 
@@ -57,17 +59,26 @@ class SpeakerLabelDialog(QDialog):
         count   : 该声纹的总句数
         span    : 首句→末句时间（如 "00:03:12 → 00:21:45"）
         clips   : 该声纹的语句时间区间 [(start, end), ...]，给了才能试听
+        others  : 其他说话人的时间区间（用于避开「别人的声音」）
 
-    ``clip_source``：本场会议录音（wav）。给到就能逐位「▶ 试听」——听着声音起名，
+    ``clip_source``：本场会议录音（混音 wav）。给到就能逐位「▶ 试听」——听着声音起名，
     比只看文字可靠得多：标错人会把脏样本学进声纹库，之后一直认错。
+
+    ``tracks``：分轨文件（``{"loopback": 系统声音, "mic": 麦克风}``）。给到就**只在
+    该说话人所在的那一路取材**：混音里麦克风会把扬声器里放的远端声音又录一遍
+    （延迟 30~40ms）= 回声，现场多人时还会混进别人的声音；分轨里两路是分开的，
+    挑对了就只有一个干净的声音。旧录音没有分轨 → 照旧用混音。
     """
 
     def __init__(self, speakers: list[dict], parent=None, known_names=(),
-                 clip_source: str | None = None, player=None):
+                 clip_source: str | None = None, player=None,
+                 tracks: dict | None = None):
         super().__init__(parent)
         self.setWindowTitle("标记发言人（按声纹认人）")
         self.resize(600, 560)
         self._clip_source = str(clip_source) if clip_source else ""
+        self._tracks = {str(k): Path(str(v)) for k, v in dict(tracks or {}).items()
+                        if v and Path(str(v)).is_file()}
         self._player = player if player is not None else ClipPlayer()
         self._clip_pcm: dict[str, PcmClip] = {}
         self._clip_windows: dict[str, Clip] = {}
@@ -216,11 +227,16 @@ class SpeakerLabelDialog(QDialog):
     def _load_clips(self, speakers: list[dict]) -> None:
         """把每位发言人的试听切片读进内存（面板打开时一次读完，点下去就不用再碰磁盘）。
 
-        先看响度再决定给不给按钮：最响的 100ms 窗都低于 ``SILENCE_RMS`` 的窗口放出来一定
-        是安静（用户会以为「播放器坏了」），换下一个候选；一个都不够响就把这位记进
-        ``_silent_labels``，卡片上直接写「这段录音几乎没有声音」。
+        取材顺序：
+        1. **有分轨** → 先按分轨挑：那一段里「明显是这一路的人在说」的那条轨道
+           （另一路只有回声/别人说话）。整段都挑不出干净窗口（两人一直重叠）才退回混音；
+        2. **没分轨**（旧录音 / 单路录音）→ 直接用混音。
+
+        再按响度筛：最响的 100ms 窗都低于 ``SILENCE_RMS`` 的窗口放出来一定是安静（用户
+        会以为「播放器坏了」），换下一个候选；一个都不够响就把这位记进 ``_silent_labels``，
+        卡片上直接写「这段录音几乎没有声音」。
         """
-        if not self._clip_source:
+        if not self._clip_source and not self._tracks:
             return
         any_readable = False
         for sp in speakers:
@@ -228,20 +244,40 @@ class SpeakerLabelDialog(QDialog):
             windows = candidate_windows(sp.get("clips") or [])
             if not label or not windows:
                 continue
+            # 避开混进别人声音的窗口（逐字稿里有每个人的时间，零成本筛一下）
+            conflicts = sp.get("others") or []
+            if conflicts:
+                clean_windows = [w for w in windows if not overlaps_any(w, conflicts)]
+                if clean_windows:
+                    windows = clean_windows
             best = 0.0
             readable = False
+            # ① 分轨优先：挑干净的那一路（没回声、只有一个人）
             for window in windows:
-                pcm = read_pcm(self._clip_source, window)
+                if not self._tracks:
+                    break
+                pcm = pick_clean_pcm(self._tracks, window)
                 if pcm is None:
                     continue
                 readable = True
                 any_readable = True
-                loudness = pcm.loudness
-                best = max(best, loudness)
-                if loudness >= SILENCE_RMS:
-                    self._clip_pcm[label] = pcm
-                    self._clip_windows[label] = window
-                    break
+                self._clip_pcm[label] = pcm
+                self._clip_windows[label] = window
+                break
+            # ② 没分轨 / 分轨里挑不出干净段 → 退回混音（至少有声音可听）
+            if label not in self._clip_pcm and self._clip_source:
+                for window in windows:
+                    pcm = read_pcm(self._clip_source, window)
+                    if pcm is None:
+                        continue
+                    readable = True
+                    any_readable = True
+                    loudness = pcm.loudness
+                    best = max(best, loudness)
+                    if loudness >= SILENCE_RMS:
+                        self._clip_pcm[label] = pcm
+                        self._clip_windows[label] = window
+                        break
             if label not in self._clip_pcm and readable:
                 self._silent_labels.add(label)
                 logger.warning("试听切片几乎没声音，不给播放按钮：%s（最响 %.4f，%d 个候选）",
@@ -250,7 +286,7 @@ class SpeakerLabelDialog(QDialog):
             # 有录音文件、但一段都读不出来：告诉用户为什么没有试听按钮（别默默消失）
             self._unreadable = True
             logger.error("本场录音读不出任何切片（文件坏了 / 被截断 / 不是 16bit PCM）：%s",
-                         self._clip_source)
+                         self._clip_source or self._tracks)
 
     def _add_audition(self, sp: dict, lay: QVBoxLayout, label: str) -> None:
         """给一张卡加「▶ 听一段」：从本场录音取一段该说话人的语音放出来。"""

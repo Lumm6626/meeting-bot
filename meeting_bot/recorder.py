@@ -34,6 +34,8 @@ SpeakerRenameEvent = Callable[[str, str], None]
 
 AUDIO_SINK_DIR = ".recording"   # 录音落盘目录（与 JSONL 日志同处，已在 .gitignore）
 AUDIO_SINK_SAMPLE_RATE = 16000  # 与采集/识别/pyannote 统一（wav 内嵌此采样率）
+# 分轨文件名后缀（与混音 wav 同目录同名）：rec_x.wav → rec_x.loopback.wav / rec_x.mic.wav
+SIDE_TRACKS = (("loopback", ".loopback.wav"), ("mic", ".mic.wav"))
 DIARIZE_INTERVAL = 60.0       # 每 60 秒跑一次说话人聚类
 DIARIZE_WINDOW = 300.0        # 每次只处理最近 5 分钟音频（滑动窗口，避免长会 O(T²) 重算）
 DIARIZE_BUFFER_SECONDS = DIARIZE_WINDOW + 60.0  # 滚动缓冲上限 = 窗口 + 一轮余量（防内存无上限增长）
@@ -129,6 +131,10 @@ class Recorder:
         self._asr_batch_max_wait = (getattr(settings, "asr_batch_max_wait", None)
                                     or ASR_BATCH_MAX_WAIT)
         self._capture = capture or AudioCapture(source=audio_source)
+        try:
+            self._capture.side_sink = self._write_side   # both 模式：两路各存一份
+        except Exception:
+            pass
         self._asr = asr
         self._translator = translator
         self._diarizer = diarizer
@@ -190,6 +196,10 @@ class Recorder:
         # 写失败只降级为「本场不存音频」：磁盘满/权限问题不能反噬录制本身。
         self._audio_sink: sf.SoundFile | None = None
         self._audio_path: Path | None = None
+        # 分轨（both 模式）：系统声音 / 麦克风各存一条，混音那条照旧
+        # → 试听和声纹可以挑干净的那一路（混音里有回声、还可能有别人说话）
+        self._side_sinks: dict[str, sf.SoundFile] = {}
+        self._side_paths: dict[str, Path] = {}
         self._started_at: datetime | None = None
         self.title = ""
 
@@ -300,6 +310,17 @@ class Recorder:
         """
         return self._audio_path
 
+    @property
+    def track_paths(self) -> dict[str, Path]:
+        """分轨文件（``{"loopback": Path, "mic": Path}``）：只有 both 模式成功落盘才有。
+
+        为什么要分轨：混音里「麦克风把扬声器里放的远端声音又录了一遍」（延迟
+        30~40ms）= 回声，现场多人时同一个片段里还会有几个人的声音。试听/声纹拿分轨
+        就能挑这个说话人真正所在的那一路。
+        """
+        return {label: path for label, path in self._side_paths.items()
+                if path.is_file()}
+
     # --- 录音落盘（SAVE_AUDIO）---
     def _open_audio_sink(self) -> None:
         """按 SAVE_AUDIO 打开整场录音 wav（16kHz 单声道 PCM_16）。
@@ -322,9 +343,41 @@ class Recorder:
                 str(path), mode="w", samplerate=AUDIO_SINK_SAMPLE_RATE,
                 channels=1, subtype="PCM_16")
             self._audio_path = path
+            self._open_side_sinks(path)
         except Exception as e:        # 磁盘满 / 只读 / 无权限 / libsndfile 异常
             self._close_audio_sink()
             self._say(f"[警告] 无法保存录音文件（本次不落盘音频，录制继续）：{e}")
+
+    def _open_side_sinks(self, mixed_path: Path) -> None:
+        """both 模式：另开「系统声音」「麦克风」两条分轨（失败只告警，混音照旧）。"""
+        if getattr(self._capture, "source", "") != SOURCE_BOTH:
+            return
+        for label, suffix in SIDE_TRACKS:
+            try:
+                side = mixed_path.with_suffix(suffix)
+                self._side_sinks[label] = sf.SoundFile(
+                    str(side), mode="w", samplerate=AUDIO_SINK_SAMPLE_RATE,
+                    channels=1, subtype="PCM_16")
+                self._side_paths[label] = side
+            except Exception as e:
+                self._side_sinks.pop(label, None)
+                self._say(f"[提示] 无法保存分轨（{label}）：{e}（不影响录音）")
+
+    def _write_side(self, label: str, chunk: np.ndarray) -> None:
+        """采集层回调：把某一路的声音写进它自己的分轨（失败即丢这一路的分轨）。"""
+        sink = self._side_sinks.get(label)
+        if sink is None:
+            return
+        try:
+            audio = np.asarray(chunk, dtype=np.float32).reshape(-1)
+            sink.write(np.clip(audio, -1.0, 1.0))
+        except Exception as e:
+            self._side_sinks.pop(label, None)
+            try:
+                sink.close()
+            except Exception:
+                pass
+            self._say(f"[提示] 分轨写入失败（{label}）：{e}（混音照旧）")
 
     def _write_audio(self, chunk: np.ndarray) -> None:
         """把一块采集音频追加写入录音文件；失败即关盘告警（只报一次）。"""
@@ -340,7 +393,14 @@ class Recorder:
             self._say(f"[警告] 录音写入失败（已停止保存本次音频，录制继续）：{e}")
 
     def _close_audio_sink(self) -> None:
-        """关闭录音文件（幂等）：关盘异常不影响录制收尾。"""
+        """关闭录音文件与分轨（幂等）：关盘异常不影响录制收尾。"""
+        sinks = list(self._side_sinks.values())
+        self._side_sinks = {}
+        for side in sinks:
+            try:
+                side.close()
+            except Exception:
+                pass
         sink, self._audio_sink = self._audio_sink, None
         if sink is None:
             return

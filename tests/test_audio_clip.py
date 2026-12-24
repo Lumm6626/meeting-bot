@@ -357,7 +357,8 @@ def test_player_falls_back_to_winsound_when_stream_cannot_open(monkeypatch):
 
     player = ClipPlayer(ready_timeout=0.5)
     player.prepare({"A": _dc_pcm(frames=1600)})            # 0.1 秒
-    assert player.ensure_ready(1.0) is True                # 主路起不来 → 备用路可用
+    # 等就绪给足余量：机器很忙时线程启动 + import numpy 可能超过 1 秒（偶发假失败）
+    assert player.ensure_ready(3.0) is True                # 主路起不来 → 备用路可用
     assert "播放器" in player.last_error
     assert player.backend == "winsound"
 
@@ -866,3 +867,74 @@ def test_read_pcm_still_rejects_real_garbage(tmp_path):
     bad = tmp_path / "garbage.wav"
     bad.write_bytes(b"\x00\x01\x02\x03" * 64)
     assert read_pcm(bad, Clip(0.0, 1.0)) is None
+
+
+# ---------------------------------------------------------------------------
+# 分轨：混音里有回声（麦克风把扬声器里放的远端声音又录了一遍）+ 串音（现场多人），
+# 试听要挑「这个说话人真正所在的那一路」
+# ---------------------------------------------------------------------------
+
+def _tone_wav(path, level: int, seconds: float = 6.0, rate: int = 16000):
+    """写一段指定振幅的正弦波 wav（用来区分两路：哪一路更响）。"""
+    frames = int(seconds * rate)
+    data = b"".join(struct.pack("<h", int(level * math.sin(2 * math.pi * 220 * i / rate)))
+                    for i in range(frames))
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(data)
+    return path
+
+
+def test_find_tracks_finds_side_files_next_to_mix(tmp_path):
+    from meeting_bot.audio_clip import find_tracks
+
+    mix = _tone_wav(tmp_path / "rec_x.wav", 8000)
+    assert find_tracks(mix) == {}                      # 老录音：只有混音
+    loop = _tone_wav(tmp_path / "rec_x.loopback.wav", 8000)
+    mic = _tone_wav(tmp_path / "rec_x.mic.wav", 4000)
+    assert find_tracks(mix) == {"loopback": loop, "mic": mic}
+    assert find_tracks("") == {}
+
+
+def test_pick_clean_pcm_chooses_the_loud_track(tmp_path):
+    """远端说话人只在 loopback 那路（响）→ 挑 loopback；现场说话人只在 mic → 挑 mic。"""
+    from meeting_bot.audio_clip import pick_clean_pcm
+
+    loop = _tone_wav(tmp_path / "rec_x.loopback.wav", 9000)
+    mic = _tone_wav(tmp_path / "rec_x.mic.wav", 300)     # 只有一点回声
+    tracks = {"loopback": loop, "mic": mic}
+    pcm = pick_clean_pcm(tracks, Clip(1.0, 3.0))
+    assert pcm is not None and pcm.loudness == pytest.approx(9000 / 32768 / math.sqrt(2), rel=0.05)
+
+    # 反过来：现场说话人（mic 响）
+    loop2 = _tone_wav(tmp_path / "rec_y.loopback.wav", 200)
+    mic2 = _tone_wav(tmp_path / "rec_y.mic.wav", 8000)
+    pcm2 = pick_clean_pcm({"loopback": loop2, "mic": mic2}, Clip(1.0, 3.0))
+    assert pcm2 is not None and pcm2.loudness == pytest.approx(8000 / 32768 / math.sqrt(2), rel=0.05)
+
+
+def test_pick_clean_pcm_skips_windows_where_both_tracks_are_loud(tmp_path):
+    """两路一样响（两人同时说话 / 回声太近）→ 这个窗口不干净，返回 None 让调用方换一段。"""
+    from meeting_bot.audio_clip import pick_clean_pcm
+
+    loop = _tone_wav(tmp_path / "rec_x.loopback.wav", 8000)
+    mic = _tone_wav(tmp_path / "rec_x.mic.wav", 7000)
+    assert pick_clean_pcm({"loopback": loop, "mic": mic}, Clip(1.0, 3.0)) is None
+    # 两路都没声音 → 也不给（宁可不播）
+    silent = _tone_wav(tmp_path / "rec_s.loopback.wav", 0)
+    assert pick_clean_pcm({"loopback": silent}, Clip(1.0, 3.0)) is None
+    assert pick_clean_pcm({}, Clip(1.0, 3.0)) is None
+
+
+def test_overlaps_any_detects_other_speaker_inside_window():
+    """窗口里混进别人的发言（重叠超过 15%）→ 判为「不干净」，挑试听时避开。"""
+    from meeting_bot.audio_clip import overlaps_any
+
+    window = Clip(0.0, 6.0)
+    assert overlaps_any(window, [(20.0, 25.0)]) is False          # 别人在别处说话
+    assert overlaps_any(window, [(5.5, 9.0)]) is False            # 0.5s/6s = 8% < 15%：能忍
+    assert overlaps_any(window, [(4.0, 8.0)]) is True             # 2s/6s = 33% → 被别人占了
+    assert overlaps_any(window, []) is False
+    assert overlaps_any(Clip(0.0, 0.0), [(0.0, 5.0)]) is False    # 零长度窗口不算

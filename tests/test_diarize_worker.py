@@ -119,7 +119,8 @@ def test_serve_protocol_handles_progress_errors_and_quit(monkeypatch):
     audio_path_note = [""]
 
     def fake_fast_result(audio, sample_rate, turns, *, num_speakers=0, first_index=0,
-                         threshold=0.0, library=None, progress=None, embed_batch=None):
+                         threshold=0.0, library=None, progress=None, embed_batch=None,
+                         tracks=None):
         calls["turns"] = turns
         calls["num_speakers"].append(num_speakers)
         calls["libraries"].append(library)
@@ -208,3 +209,27 @@ def test_serve_survives_non_object_json(monkeypatch):
     lines = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
     errs = [x for x in lines if x.get("ok") is False]
     assert len(errs) == 3 and any("object" in e.get("error", "") for e in errs)
+
+
+def test_embed_windows_prefers_the_loud_track_per_window():
+    """分轨：每个窗口挑最响的那一路（混音里有回声/串音，分轨里是分开的）。"""
+    rate = 1000
+    n = 12 * rate
+    mix = np.full(n, 0.3, dtype=np.float32)
+    # loopback 前 6 秒响、mic 后 6 秒响（两个人分别在两个时间段说）
+    loop = np.concatenate([np.full(6 * rate, 0.9, dtype=np.float32),
+                           np.full(6 * rate, 0.02, dtype=np.float32)])
+    mic = np.concatenate([np.full(6 * rate, 0.02, dtype=np.float32),
+                          np.full(6 * rate, 0.85, dtype=np.float32)])
+    seen = []
+
+    def fake_embed(chunks, sr):
+        seen.extend(float(np.mean(c)) for c in chunks)
+        return [np.ones(4, dtype=np.float32) for _ in chunks]
+
+    windows = [(0, 1.0, 4.0), (1, 7.0, 10.0)]
+    dw._embed_windows({"mix": mix, "loopback": loop, "mic": mic}, rate, windows,
+                      fake_embed)
+    assert len(seen) == 2
+    assert seen[0] == pytest.approx(0.9, abs=0.01), "前一段应取 loopback（远端说话人）"
+    assert seen[1] == pytest.approx(0.85, abs=0.01), "后一段应取 mic（现场说话人）"

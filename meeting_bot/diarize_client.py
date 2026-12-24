@@ -189,7 +189,7 @@ class FastDiarizer:
                      num_speakers: int = 0, first_index: int = 0,
                      library: dict | None = None,
                      on_progress: Callable[[int, int], None] | None = None,
-                     threshold: float = 0.0) -> dict:
+                     threshold: float = 0.0, tracks: dict | None = None) -> dict:
         """回合级声纹分人（一个发言回合一条向量，几百段 ≈ 半分钟）。
 
         阻塞直到出结果；``on_progress(done, total)`` 随批次回调（同线程）。
@@ -201,6 +201,10 @@ class FastDiarizer:
                    "threshold": float(threshold or 0.0)}
         if library:
             request["library"] = library
+        if tracks:
+            # 分轨（系统声音 / 麦克风）：让子进程每个窗口挑最响的那一路，
+            # 避免混音里的回声和别人说话的声音污染声纹
+            request["tracks"] = {str(k): str(v) for k, v in dict(tracks).items() if v}
         with self._lock:
             self._next_id += 1
             request_id = self._next_id
