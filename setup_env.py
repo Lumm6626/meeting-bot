@@ -63,29 +63,46 @@ def main() -> int:
     translate_model = ask("翻译模型名", provider["translate_model"])
     minutes_model = ask("纪要模型名", provider["minutes_model"] or translate_model)
 
-    print("\n② 语音识别方式：")
-    print("  groq = 云端识别（推荐，延迟约 3~5 秒，需免费注册 console.groq.com 拿 key）")
-    print("  local = 本地识别（零成本、不出本机，但延迟 30~55 秒）")
-    asr = ask("识别方式 groq/local", "groq").lower()
-    groq_key = ""
-    if asr == "groq":
-        groq_key = ask("Groq API Key（gsk_ 开头，直接回车则改用本地识别）")
+    print("\n② 语音识别（谁把声音变成文字）：")
+    print("  deepgram = 云端 Nova（推荐：注册送 $200≈700 小时，延迟 1~2 秒）")
+    print("             https://console.deepgram.com → 注册 → API Keys")
+    print("  groq     = 云端 whisper（免费层 100 次/天，延迟 1~3 秒）")
+    print("             https://console.groq.com → API Keys → Create")
+    print("  sensevoice = 本地识别（零成本、无配额、不出本机；要先下 229MB 模型）")
+    asr = ask("识别方式 deepgram/groq/sensevoice", "deepgram").lower()
+    if asr not in ("deepgram", "groq", "sensevoice"):
+        asr = "deepgram"
+    deepgram_key = groq_key = ""
+    if asr == "deepgram":
+        deepgram_key = ask("Deepgram API Key（直接回车则改用本地 sensevoice）")
+        if not deepgram_key:
+            asr = "sensevoice"
+    elif asr == "groq":
+        groq_key = ask("Groq API Key（gsk_ 开头，直接回车则改用本地 sensevoice）")
         if not groq_key:
-            asr = "local"
-            print("  已切换为本地识别模式")
+            asr = "sensevoice"
+    if asr == "sensevoice":
+        print("  用本地 SenseVoice：稍后安装脚本会下模型（229MB，走 hf-mirror）")
+    fallback = "deepgram,sensevoice" if asr == "groq" else "sensevoice"
+    if asr == "sensevoice":
+        fallback = ""
 
-    print("\n③ 说话人区分（可选，需要 HuggingFace 账号）：")
-    print("  需要：1) 注册 huggingface.co 创建 token；2) 依次在三个模型页点 Agree：")
+    print("\n③ 说话人区分 / 声纹认人（可选，需要 HuggingFace 账号）：")
+    print("  不填也能用（只是逐字稿里没有「谁说的」）。要填的话：")
+    print("  1) 注册 huggingface.co → Settings → Access Tokens → 新建 token(hf_ 开头)")
+    print("  2) 在模型页点 Agree 接受协议（三个都要点）：")
     print("     https://huggingface.co/pyannote/speaker-diarization-3.1")
     print("     https://huggingface.co/pyannote/segmentation-3.0")
     print("     https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM")
     hf_token = ask("HuggingFace token（hf_ 开头，直接回车跳过）")
-
+    if hf_token:
+        print("  已填：安装完成后「会后快速认人 + 复核发言人（听录音段确认）」就能用")
     # ---- 密钥写入 Windows 凭据管理器（三处：翻译 / Groq / HF）----
     # 空值也调用一次：清空旧凭据（删条目），避免「向导里留空、程序仍用旧 key」。
     secrets = (
         ("opencode_api_key", api_key),
         ("groq_api_key", groq_key),
+        ("deepgram_api_key", deepgram_key),
         ("hf_token", hf_token),
     )
     keyring_ok = True
@@ -111,18 +128,23 @@ def main() -> int:
         f"MINUTES_MODEL={minutes_model}",
         "WHISPER_MODEL=small",
         f"ASR_PROVIDER={asr}",
+        f"ASR_FALLBACK={fallback}",
     ]
-    if keyring_ok:
-        lines += [f"# GROQ_API_KEY：{KEYRING_HINT}", "GROQ_API_KEY="]
-    else:
-        lines.append(f"GROQ_API_KEY={groq_key}")
-    if keyring_ok:
-        lines += [f"# HF_TOKEN：{KEYRING_HINT}", "HF_TOKEN="]
-    else:
-        lines.append(f"HF_TOKEN={hf_token}")
+    for env_name, secret_value in (("GROQ_API_KEY", groq_key),
+                                   ("DEEPGRAM_API_KEY", deepgram_key),
+                                   ("HF_TOKEN", hf_token)):
+        if keyring_ok:
+            lines += [f"# {env_name}：{KEYRING_HINT}", f"{env_name}="]
+        else:
+            lines.append(f"{env_name}={secret_value}")
     lines += [
-        "DIARIZE_ENABLED=" + ("true" if hf_token else "false"),
+        # 开会时的实时标注很慢（CPU 跑不动实时），默认关；会后离线快速认人默认开
+        "DIARIZE_ENABLED=false",
+        f"OFFLINE_DIARIZE={'true' if hf_token else 'false'}",
+        f"FAST_DIARIZE={'true' if hf_token else 'false'}",
+        "VOICEPRINT_ENABLED=true",
         "AUDIO_SOURCE=both",
+        "SAVE_AUDIO=true",
         "OUTPUT_DIR=会议记录",
         "# 国内网络下载 HuggingFace 模型走镜像（官方 CDN 常被墙）",
         "HF_ENDPOINT=https://hf-mirror.com",

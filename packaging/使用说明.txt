@@ -1,0 +1,88 @@
+会议翻译助手 —— 使用说明
+==================================================
+
+【这是什么】
+一个 Windows 小工具：把电脑能听到的声音（线上会议里对方的话、你自己的话、现场对话）
+实时翻译成中文字幕；会后自动生成双语逐字稿（逐字稿.md）和中文会议纪要（纪要.docx）。
+还能事后「听一段录音就知道这句话是谁说的」，并记住每个人的声音（声纹库，只存本机）。
+
+
+【一、装它（约 5~10 分钟，只需做一次）】
+1. 装 Python 3.12
+   下载：https://www.python.org/downloads/release/python-3128/
+   安装时**务必勾选** "Add python.exe to PATH"
+   （Windows 10/11 也可以直接双击 安装.bat，脚本会尝试用 winget 自动装）
+
+2. 双击本文件夹里的「安装.bat」
+   它会依次做 6 件事（全自动，中间只有一步要你填 key）：
+   ① 找 Python 3.12
+   ② 建运行环境 .venv
+   ③ 装依赖（约 1GB，走国内镜像；如果文件夹里有 wheels\ 就离线装）
+   ④ 首次配置向导：按提示填 2~3 个 key（见下）
+   ⑤ 准备模型（如果文件夹里有 模型种子\ 就直接拷，没有就自动下载 229MB）
+   ⑥ 在桌面建「会议翻译助手」快捷方式
+
+3. 需要准备的 key（配置向导里会引导填）
+   a) 翻译服务 key —— 必须
+      · DeepSeek 官方（便宜，推荐）：https://platform.deepseek.com/ → API keys
+      · 或任何 OpenAI 兼容接口（通义、月之暗面、本地 Ollama 都行）
+   b) 语音识别 key —— 推荐填（不填会自动退回本地识别）
+      · Deepgram（推荐，注册送 $200 额度≈700 小时，延迟 1~2 秒）
+        https://console.deepgram.com → 注册 → API Keys
+      · 或 Groq（免费层 100 次/天）https://console.groq.com → API keys
+      · 都不填 = 本地 SenseVoice（免费无配额，延迟 1~3 秒，模型 229MB）
+   c) HuggingFace token —— 可选，只有「区分谁在说话 / 声纹认人」才需要
+      · 注册 https://huggingface.co → Settings → Access Tokens → 新建（hf_ 开头）
+      · 并在下面三个页面各点一次 Agree：
+        https://huggingface.co/pyannote/speaker-diarization-3.1
+        https://huggingface.co/pyannote/segmentation-3.0
+        https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM
+   key 会存进 Windows 凭据管理器（凭据管理器 → Windows 凭据 → meeting-bot），
+   .env 里不留明文，可以放心备份。
+
+
+【二、用它】
+1. 双击桌面「会议翻译助手」→ 1 秒内出窗口
+2. 会议名自动按「年-月-日 时:分」填好，可自己改（名字会变成产物文件夹名）
+3. 点「开始记录」：
+   · 线上会议（Teams/Zoom/腾讯会议）：不用做任何设置，电脑放出来的声音和你说话都会录
+   · 现场对话：也在录，麦克风的声音一并算进去
+   · 字幕浮窗出现，边开会边看中文；拖窗口移动、拖边缘缩放、滚轮调字号
+4. 会议结束点「结束并生成纪要」→ 几秒到几分钟后产物在 会议记录\ 目录下：
+   · 逐字稿.md （中英对照，按发言人分段）
+   · 纪要.docx （要点 / 结论 / 行动项，中文）
+5. 「复核发言人」（听声音确认是谁）：
+   · 会后会自动跳出来（或自己点主窗口的「复核发言人」，可先选任意一场历史会议）
+   · 每位参会者一张卡，点「▶ 听一段」就能听到这个人说的话
+   · 填名字 → 保存 → 整场一起改名，这个名字的声音同时学进声纹库
+   · 下次开会会自动认出熟人（显示真名）；认不准的会留白让你确认
+6. 说话人声纹库是本机文件 声纹库.json（生物特征，不会上传、不会随会议导出）
+
+
+【三、常见问题】
+· 字幕后很久才出/一直不来
+  → 多半是识别 key 没配或额度用完了。看窗口最下面那行提示；
+    换成 Deepgram 或让安装脚本装好本地 SenseVoice 模型即可
+· 听不到试听 / 复核面板里没有「▶ 听一段」
+  → 需要录音文件（SAVE_AUDIO=true，默认就是开）；老录音文件坏了会自动修
+· 录音里有回声、或者一段里好几个人声音
+  → 老版本把「系统声音 + 麦克风」相加成一条混音。新版本会另存两条分轨
+    （rec_xxxx.loopback.wav / .mic.wav），试听自动挑干净的那一路
+· 说话人分得不准 / 认错人
+  → 在复核面板里听一段、填对名字就学会了；多复核几场会越来越准
+· 想换 key / 重填配置
+  → 删掉文件夹里的 .env，再跑一次 安装.bat（或 .venv\Scripts\python setup_env.py）
+· 想完全卸载
+  → 删掉整个文件夹即可（凭据管理器里的 meeting-bot 条目可顺手删掉）
+
+
+【四、给「帮忙装电脑」的人看的小抄】
+· 发布包结构：源码 + 安装.bat + 使用说明.txt + .env.example
+· 双击 安装.bat 即可；无网/内网环境用带 wheels\ 与 模型种子\ 的完整包
+· 需要排错时看这两个日志：
+     logs\meeting-YYYYMMDD.log     运行日志（每个关键动作都有一行）
+     logs\diarize-worker.log       声纹子进程日志
+· 一键体检命令（在文件夹里打开命令行）：
+     .venv\Scripts\python scripts\audition_selftest.py     # 试听有没有声音（会真放一声）
+     .venv\Scripts\python scripts\voiceprint_report.py     # 声纹库体检
+     .venv\Scripts\python scripts\sync_voiceprints.py      # 复核结果对账进声纹库

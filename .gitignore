@@ -28,6 +28,7 @@ cache/
 声纹库.json
 声纹库.json.tmp
 声纹库.json.bak-*
+dist/
 
 # 识别自动学习数据（术语库/纠错表，本地生物无关数据）
 术语库.json
