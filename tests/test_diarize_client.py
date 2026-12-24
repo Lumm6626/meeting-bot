@@ -28,6 +28,10 @@ for raw in sys.stdin:
         break
     rid = req.get("id")
     wav = str(req.get("wav") or "")
+    if req.get("op") == "embed":
+        print(json.dumps({"id": rid, "ok": True, "vector": [0.6, 0.8],
+                          "windows": 3}), flush=True)
+        continue
     if wav.endswith("crash.wav"):
         raise SystemExit(3)                  # 进程直接没了（段错误 / 被杀）
     if wav.endswith("hang.wav"):
@@ -148,3 +152,13 @@ def test_spawn_worker_injects_token_and_utf8(monkeypatch):
 
     dc.spawn_worker("")
     assert "HF_TOKEN" not in seen["env"], "空 token 不该污染子进程环境"
+
+
+def test_client_embed_spans_returns_vector(tmp_path):
+    """embed_spans：一组时间区间 → 一条平均向量（同一套请求/响应管道）。"""
+    client = FastDiarizer(spawn=_spawn(tmp_path))
+    try:
+        vec = client.embed_spans(tmp_path / "m.wav", [(0.0, 3.0), (4.0, 7.0)])
+    finally:
+        client.close()
+    assert vec == [0.6, 0.8]

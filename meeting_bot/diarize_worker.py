@@ -330,6 +330,20 @@ def _run_fast(args, result: dict) -> dict:
     return result
 
 
+def _embedding_backend(token: str = ""):
+    """声纹批量后端（抽成函数方便测试 monkeypatch；正式实现见 voiceprints）。"""
+    from meeting_bot.voiceprints import _build_batch_embedder
+
+    return _build_batch_embedder(token or None)
+
+
+def np_mean(vectors):
+    """平均向量（numpy 惰性 import：模块顶部不拖 torch/numpy）。"""
+    import numpy as np
+
+    return np.mean(np.stack([np.asarray(v, dtype=np.float32) for v in vectors]), axis=0)
+
+
 def _clean_turns(raw) -> list[tuple[float, float]]:
     """把请求里的回合区间洗干净：非数/非有限/倒序丢掉，起点裁到 ≥ 0，按时间排序。
 
@@ -370,6 +384,7 @@ def _serve() -> int:
         if str(request.get("op") or "") == "quit":
             break
         request_id = request.get("id")
+        op = str(request.get("op") or "fast")
         try:
             started = time.monotonic()
             wav = str(request.get("wav") or "")
@@ -388,6 +403,27 @@ def _serve() -> int:
             if not turns:
                 duration = len(audio) / max(1, sample_rate)
                 turns = [(0.0, duration)] if duration > 0 else []
+            if op == "embed":
+                # 一组时间区间 → 一条平均声纹向量（给「复核过但没有向量的场次」补学）
+                from meeting_bot.fast_identify import plan_windows
+
+                spans = _clean_turns(request.get("spans"))
+                windows = plan_windows(spans)
+                embed_batch = _embedding_backend()
+                vectors = _embed_windows(audio, sample_rate, windows, embed_batch)
+                usable = [v for v in vectors if v is not None]
+                if not usable:
+                    print(json.dumps({"id": request_id, "ok": True, "vector": []}),
+                          flush=True)
+                    continue
+                mean = np_mean(usable)
+                mean = mean / max(1e-8, float((mean * mean).sum()) ** 0.5)
+                print(json.dumps({"id": request_id, "ok": True,
+                                  "vector": [round(float(x), 6) for x in mean],
+                                  "windows": len(usable),
+                                  "elapsed": round(time.monotonic() - started, 2)}),
+                      flush=True)
+                continue
             library = _JsonLibrary(request.get("library"))
 
             def progress(done: int, total: int, _id=request_id) -> None:

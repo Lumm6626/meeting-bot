@@ -185,33 +185,17 @@ class FastDiarizer:
                 pass
 
     # ------------------------------------------------------------ 对外
-    def fast_diarize(self, wav: str | Path, turns,
-                     num_speakers: int = 0, first_index: int = 0,
-                     library: dict | None = None,
-                     on_progress: Callable[[int, int], None] | None = None,
-                     threshold: float = 0.0, tracks: dict | None = None) -> dict:
-        """回合级声纹分人（一个发言回合一条向量，几百段 ≈ 半分钟）。
-
-        阻塞直到出结果；``on_progress(done, total)`` 随批次回调（同线程）。
-        """
-        request = {"op": "fast", "wav": str(wav),
-                   "turns": [[float(a), float(b)] for a, b in turns],
-                   "num_speakers": int(num_speakers or 0),
-                   "first_index": int(first_index or 0),
-                   "threshold": float(threshold or 0.0)}
-        if library:
-            request["library"] = library
-        if tracks:
-            # 分轨（系统声音 / 麦克风）：让子进程每个窗口挑最响的那一路，
-            # 避免混音里的回声和别人说话的声音污染声纹
-            request["tracks"] = {str(k): str(v) for k, v in dict(tracks).items() if v}
+    def _request(self, request: dict,
+                 on_progress: Callable[[int, int], None] | None = None) -> dict:
+        """发一条请求并等它的响应（按 id 匹配；进度行回调；超时/崩溃抛错）。"""
         with self._lock:
             self._next_id += 1
             request_id = self._next_id
+            request = dict(request)
             request["id"] = request_id
             proc = self._ensure_proc()
             try:
-                proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+                proc.stdin.write(json.dumps(request, ensure_ascii=True) + "\n")
                 proc.stdin.flush()
             except Exception as e:
                 self._discard_proc()
@@ -251,10 +235,48 @@ class FastDiarizer:
                     continue                      # 只是「开始加载模型」之类的阶段行
                 break
         if not resp.get("ok"):
-            detail = str(resp.get("error") or "快速分人失败")
+            detail = str(resp.get("error") or "分人子进程报错")
             logger.warning("分人子进程报错：%s", detail)
             raise DiarizeWorkerError(detail)
         return resp
+
+    def fast_diarize(self, wav: str | Path, turns,
+                     num_speakers: int = 0, first_index: int = 0,
+                     library: dict | None = None,
+                     on_progress: Callable[[int, int], None] | None = None,
+                     threshold: float = 0.0, tracks: dict | None = None) -> dict:
+        """回合级声纹分人（一个发言回合一条向量，几百段 ≈ 半分钟）。
+
+        阻塞直到出结果；``on_progress(done, total)`` 随批次回调（同线程）。
+        """
+        request = {"op": "fast", "wav": str(wav),
+                   "turns": [[float(a), float(b)] for a, b in turns],
+                   "num_speakers": int(num_speakers or 0),
+                   "first_index": int(first_index or 0),
+                   "threshold": float(threshold or 0.0)}
+        if library:
+            request["library"] = library
+        if tracks:
+            # 分轨（系统声音 / 麦克风）：让子进程每个窗口挑最响的那一路，
+            # 避免混音里的回声和别人说话的声音污染声纹
+            request["tracks"] = {str(k): str(v) for k, v in dict(tracks).items() if v}
+        return self._request(request, on_progress=on_progress)
+
+    def embed_spans(self, wav: str | Path, spans,
+                    tracks: dict | None = None) -> list[float]:
+        """给一组时间区间，算它们的**平均声纹向量**（复核过但日志里没向量的场次补学用）。
+
+        返回 L2 归一化后的向量（list[float]）；算不出来返回空列表。
+        """
+        request = {"op": "embed", "wav": str(wav),
+                   "spans": [[float(a), float(b)] for a, b in spans]}
+        if tracks:
+            request["tracks"] = {str(k): str(v) for k, v in dict(tracks).items() if v}
+        resp = self._request(request)
+        try:
+            return [float(x) for x in (resp.get("vector") or [])]
+        except (TypeError, ValueError):
+            return []
 
     def close(self) -> None:
         """收掉子进程（退程序时调用，幂等；终态不再重启）。"""

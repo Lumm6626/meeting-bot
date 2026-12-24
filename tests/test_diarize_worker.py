@@ -233,3 +233,28 @@ def test_embed_windows_prefers_the_loud_track_per_window():
     assert len(seen) == 2
     assert seen[0] == pytest.approx(0.9, abs=0.01), "前一段应取 loopback（远端说话人）"
     assert seen[1] == pytest.approx(0.85, abs=0.01), "后一段应取 mic（现场说话人）"
+
+
+def test_serve_embed_op_returns_normalized_mean_vector(monkeypatch):
+    """op=embed：一组时间区间 → 平均声纹向量（给「复核过但日志没向量」的场次补学）。"""
+    import io as _io
+
+    monkeypatch.setattr(dw, "_read_wav", lambda path: (_audio(12.0), 16000))
+    monkeypatch.setattr(dw, "_embedding_backend",
+                        lambda *a, **k: (lambda chunks, sr: [np.array([2.0, 0.0])
+                                                             for _ in chunks]))
+    requests = [
+        {"id": 1, "op": "embed", "wav": "a.wav", "spans": [[0.0, 3.0], [4.0, 7.0]]},
+        {"id": 2, "op": "embed", "wav": "a.wav", "spans": [[0.0, 0.4]]},   # 太短 → 空
+        {"op": "quit"},
+    ]
+    monkeypatch.setattr(sys, "stdin", _io.StringIO("\n".join(json.dumps(r) for r in requests)))
+    out = _io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    assert dw._serve() == 0
+    lines = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+    first = next(x for x in lines if x.get("id") == 1 and "ok" in x)
+    assert first["ok"] and first["vector"] == [1.0, 0.0]        # 归一化后的平均向量
+    assert first["windows"] == 2
+    second = next(x for x in lines if x.get("id") == 2 and "ok" in x)
+    assert second["ok"] and second["vector"] == []
