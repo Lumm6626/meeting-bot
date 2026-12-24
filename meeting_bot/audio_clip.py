@@ -56,7 +56,6 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # 太短的片段听不出音色（"嗯""OK"这种），太长用户等得不耐烦
-CLIP_MIN_SECONDS = 2.0
 CLIP_MAX_SECONDS = 6.0
 # 相邻语句间隔小于这个值就拼成一段（换气/停顿不算断开）
 SPAN_JOIN_GAP = 1.0

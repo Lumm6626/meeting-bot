@@ -18,7 +18,8 @@
 - 本模块**只做纯计算**（numpy + 时间区间），不 import torch / pyannote，不碰 Qt；
   向量由调用方（子进程 ``diarize_worker --fast``）算好后传进来 —— 这样既能在主进程
   安全跑，也能被测试用合成向量覆盖。
-- 认人宁缺毋滥：单段阈值默认 0.80，簇级 0.75；达不到就留给用户命名（面板）。
+- 认人宁缺毋滥：单段阈值 0.82、簇级 0.78、质心直命 0.85（2026-12-24 留一验证：
+  0.75 曾把 Andy Liu 认成 Ciel Wang 0.77）；达不到就留给用户命名（面板）。
 """
 from __future__ import annotations
 
@@ -33,10 +34,10 @@ MAX_WINDOW = 6.0           # 每段最多取 6s（实测 5s 起推理明显变�
 # 两个簇的质心余弦 ≥ 0.62 就并成一簇。实测（200 段真实会议音频）：
 # 0.72 会把同一个人拆成几十个单段簇，0.62 得到 6~9 簇，与参会人数吻合。
 CLUSTER_THRESHOLD = 0.62
-CLUSTER_KNOWN_THRESHOLD = 0.72   # 簇平均向量比对声纹库的阈值（簇比单段稳，可略松）
-SEGMENT_KNOWN_THRESHOLD = 0.75   # 单段认人的阈值（再加簇级一致性校验，见 classify）
+CLUSTER_KNOWN_THRESHOLD = 0.78   # 簇平均向量比对声纹库的阈值（簇比单段稳，可略松）
+SEGMENT_KNOWN_THRESHOLD = 0.82   # 单段认人的阈值（再加簇级一致性校验，见 classify）
 MIN_VOTES_RATIO = 0.6      # 簇内至少 60% 的片段投给同一个名字才算认出来
-STRONG_CENTROID = 0.80     # 质心相似度足够高时，一个人也能直接命名（不必投票）
+STRONG_CENTROID = 0.85     # 质心相似度足够高时，一个人也能直接命名（不必投票）
 
 
 @dataclass

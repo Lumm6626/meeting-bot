@@ -29,13 +29,16 @@ VOICEPRINT_FILENAME = "声纹库.json"
 FORMAT_VERSION = 1
 # 每人保留的历史样本上限：再多只会拖慢匹配、放大「陈年设备差异」，收益递减
 MAX_VECTORS = 20
-DEFAULT_THRESHOLD = 0.75
+DEFAULT_THRESHOLD = 0.78
 # 落盘时保留的小数位：1e-6 对余弦相似度的影响远小于阈值粒度，文件却能小一半
 VECTOR_DECIMALS = 6
 # 判「同一个样本」的相似度门槛：两条向量几乎完全一致（同一次计算的产物被重复登记）
 # 就不再入库。0.999 远高于「同一人不同片段/不同设备」的正常差异（实测同人跨会议
 # 0.73~0.82），所以不会把真正有价值的漂移样本当重复丢掉。
 DEDUPE_SIMILARITY = 0.999
+# 「同一个人自己的两条样本」至少该像到这个程度才算一组：低于它的那条是离群样本
+# （跨设备正常漂移实测 0.7~0.85；0.45 以下基本就是两个人了）
+OUTLIER_CLUSTER_SIMILARITY = 0.45
 
 # 声纹模型与「每段 / 每人」的取音上限（见 compute_speaker_embeddings）
 EMBED_MODEL = "pyannote/wespeaker-voxceleb-resnet34-LM"
@@ -264,6 +267,54 @@ class VoiceprintLibrary:
                 # 重复登记同时把「见过几场」吹大了：收敛到样本数（只降不升，不猜原值）
                 entry["meetings"] = min(int(entry.get("meetings") or 0), len(kept))
         return removed
+    def prune_outliers(self, cluster_threshold: float = OUTLIER_CLUSTER_SIMILARITY
+                       ) -> dict[str, list[list[float]]]:
+        """同一个人的样本互相不像（跨设备漂移过大 / 某场标错了）时，只留最相一致的一组。
+
+        为什么：实测库里会出现「同一人名下 0.00 / -0.05 相似度」的向量（两个名字标到同
+        一个人，或那场聚错了）—— 留着只会在比对时把别人吸过来、或者本人反而认不出。
+        做法：按相似度 ≥ ``cluster_threshold`` 单链接分组，保留成员最多的那组（并列取
+        组内平均相似度更高的）；**只有 1 条样本的人不动**（没得比）。
+
+        返回 ``{姓名: [被删掉的向量, ...]}``（不自动落盘：由调用方备份后 save）。
+        """
+        removed: dict[str, list[list[float]]] = {}
+        with self._lock:
+            for name, entry in list(self._people.items()):
+                vectors = list(entry.get("vectors") or [])
+                count = len(vectors)
+                if count < 2:
+                    continue
+                parent = list(range(count))
+
+                def find(index: int) -> int:
+                    while parent[index] != index:
+                        parent[index] = parent[parent[index]]
+                        index = parent[index]
+                    return index
+
+                for i in range(count):
+                    for j in range(i + 1, count):
+                        if cosine(vectors[i], vectors[j]) >= cluster_threshold:
+                            parent[find(i)] = find(j)
+                groups: dict[int, list[int]] = {}
+                for i in range(count):
+                    groups.setdefault(find(i), []).append(i)
+                if len(groups) == 1:
+                    continue
+
+                def quality(idxs: list[int]) -> tuple:
+                    sims = [cosine(vectors[a], vectors[b])
+                            for k, a in enumerate(idxs) for b in idxs[k + 1:]]
+                    return (len(idxs), round(sum(sims) / len(sims), 4) if sims else 0.0)
+
+                keep = set(max(groups.values(), key=quality))
+                dropped = [vectors[i] for i in range(count) if i not in keep]
+                entry["vectors"] = [vectors[i] for i in range(count) if i in keep]
+                entry["updated"] = _now_iso()
+                removed[name] = dropped
+        return removed
+
     def save(self) -> bool:
         """写 JSON（UTF-8、缩进 1、先写临时文件再原子替换）；失败记 last_error 返回 False。"""
         with self._lock:

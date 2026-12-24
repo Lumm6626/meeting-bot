@@ -418,3 +418,39 @@ def test_embeddings_model_unavailable_returns_empty(monkeypatch):
 
     monkeypatch.setattr(vp, "_build_embedder", boom)
     assert compute_speaker_embeddings(_audio(30), SR, [(0, 10, "A")]) == {}
+
+
+# ---------------------------------------------------------------------------
+# 离群样本清理（同一个人名下互相不像的向量：跨设备漂移过大 / 某场标错了）
+# ---------------------------------------------------------------------------
+
+def test_prune_outliers_keeps_consistent_group_and_drops_rest(tmp_path):
+    """同一个人 3 条里 2 条像、1 条完全不像 → 只留像的那一组；1 条的人不动。"""
+    from meeting_bot.voiceprints import cosine
+
+    lib = _lib(tmp_path)
+    a, b = [1.0, 0.0, 0.0, 0.0], [0.95, 0.05, 0.0, 0.0]      # 彼此 0.999
+    junk = [0.0, 0.0, 1.0, 0.0]                              # 跟 a/b 相似度 0
+    for v in (a, b, junk):
+        lib.add("张总", v)
+    lib.add("李四", [0.0, 1.0, 0.0, 0.0])                    # 只有 1 条
+
+    removed = lib.prune_outliers()
+
+    assert set(removed) == {"张总"}, "只有 1 条样本的人不该被除数"
+    assert len(removed["张总"]) == 1
+    assert cosine(removed["张总"][0], junk) == pytest.approx(1.0, abs=1e-6)
+    left = lib.vectors_of("张总")
+    assert len(left) == 2 and cosine(left[0], left[1]) > 0.99
+    assert len(lib.vectors_of("李四")) == 1
+    assert lib.prune_outliers() == {}                         # 再跑一次没有可删的
+
+
+def test_prune_outliers_all_dissimilar_keeps_one(tmp_path):
+    """3 条互相都不像（标错了 / 拼进别人）：只留 1 条（取最「居中」的那组）。"""
+    lib = _lib(tmp_path)
+    for v in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]):
+        lib.add("Marissa", v)
+    removed = lib.prune_outliers()
+    assert len(removed["Marissa"]) == 2
+    assert len(lib.vectors_of("Marissa")) == 1

@@ -117,8 +117,9 @@ class Settings:
     # 声纹库（VOICEPRINT_ENABLED / VOICEPRINT_THRESHOLD）：会后算声纹向量记住「谁的声音」，
     # 下次自动认人；用户在表格里改名即入库学习。库是本机 声纹库.json（已 git 忽略）。
     voiceprint_enabled: bool = True
-    # 余弦相似度阈值：越高越保守（宁可认不出，不可认错人）；0.75 是实测较稳的默认值
-    voiceprint_threshold: float = 0.75
+    # 余弦相似度阈值：越高越保守（宁可认不出，不可认错人）。0.78 = 2026-12-24 拿
+    # 复核过的全部向量留一验证：0.75 会把 Andy Liu 认成 Ciel Wang（0.77），0.78 起 0 认错
+    voiceprint_threshold: float = 0.78
     # Deepgram 云端识别（ASR_PROVIDER=deepgram）：key / 模型 / 语种。
     # 语种默认 en（nova-3 对英文最准）；中文会议不用手动改——adapter 见主语种识别为空
     # 会自动换另一语种（en↔zh）并把整场主语种切过去（见 asr_deepgram.py）。
@@ -339,5 +340,5 @@ def load_settings(env_path: Path | None = None) -> Settings:
         fast_diarize=_bool_env("FAST_DIARIZE", True),
         reexport_minutes_llm=_bool_env("REEXPORT_MINUTES_LLM", False),
         voiceprint_enabled=_bool_env("VOICEPRINT_ENABLED", True),
-        voiceprint_threshold=_float_env_or("VOICEPRINT_THRESHOLD", 0.75),
+        voiceprint_threshold=_float_env_or("VOICEPRINT_THRESHOLD", 0.78),
     )

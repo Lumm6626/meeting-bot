@@ -209,8 +209,3 @@ def setup_logging(directory: str | Path | None = None,
         sys.stderr = _LogStream(logger)   # type: ignore[assignment]
     _log_path = path
     return path
-
-
-def get_logger(name: str = LOGGER_NAME) -> logging.Logger:
-    """取一个挂在 meeting_bot 名下的 logger（供各模块统一调用）。"""
-    return logging.getLogger(name)

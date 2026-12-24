@@ -26,44 +26,6 @@ def pretty_speaker_label(label: str) -> str:
 
 
 MERGE_GAP_SECONDS = 0.8      # 未标注时：停顿 < 0.8s 视为同一段话
-MAX_BLOCK_CHARS = 320        # 单个发言段最多约 320 字（超了再起一段，避免一大坨）
-
-_END_PUNCT = "。！？；：，、….!?;:,"
-_CJK_CHAR = re.compile(r"[一-鿿]")
-
-
-def _last_word_char(text: str) -> str:
-    """取末尾最后一个「字/字母/数字」（跳过标点空白），用来判断中文还是英文语境。"""
-    for ch in reversed(text):
-        if ch.isalnum():
-            return ch
-    return ""
-
-
-def join_sentences(parts: list[str], *, sep_empty: str = "，") -> str:
-    """把同一发言人的多句拼成一段（中文补「，」，英文补空格，避免单词/句子粘连）。"""
-    out = ""
-    for raw in parts:
-        piece = (raw or "").strip()
-        if not piece:
-            continue
-        if not out:
-            out = piece
-            continue
-        prev_char = out[-1]
-        next_char = piece[0]
-        cjk_context = bool(_CJK_CHAR.match(_last_word_char(out))
-                           or _CJK_CHAR.match(next_char))
-        if prev_char in "。！？；：，、…":
-            out += piece                      # 中文句末/句中标点：直接相接
-        elif prev_char in ".!?;:,":
-            out += ("" if cjk_context else " ") + piece
-        elif cjk_context:
-            out += sep_empty + piece
-        else:
-            out += " " + piece
-    return out
-
 
 def fmt_ts(seconds: float) -> str:
     """秒 → [HH:MM:SS]"""
@@ -346,10 +308,6 @@ def _replay_lines(lines, store) -> None:
                 if label and vector:
                     store.voice_vectors[label] = vector
             # footer 只是标记，回放时无需处理
-
-
-def _block_chars(segs: list[Segment]) -> int:
-    return sum(len((s.text or "") + (s.translation or "")) for s in segs)
 
 
 def _flush_turn(lines: list[str], segs: list[Segment], store) -> None:

@@ -6,6 +6,7 @@
     python scripts/voiceprint_report.py              # 表格（默认）
     python scripts/voiceprint_report.py --json       # 机器可读
     python scripts/voiceprint_report.py --dedupe     # 清掉历史重复样本（先备份）
+    python scripts/voiceprint_report.py --prune      # 清掉同一个人名下「互相不像」的离群样本
 
 「留一召回」= 拿某个人的某条样本去查库（排除它自己），看排第一的是不是本人。
 单条样本没法留一自检，显示 «—» ——也就意味着这个人的可靠性还没经过验证。
@@ -112,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     ap.add_argument("--dedupe", action="store_true",
                     help="清掉近似重复的历史样本（先备份成 声纹库.json.bak-时间戳）")
+    ap.add_argument("--prune", action="store_true",
+                    help="清掉同一个人的离群样本（跟自己其他样本都不像的那几条；先备份）")
     ap.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
                     help=f"认人阈值（默认 {DEFAULT_THRESHOLD}）")
     args = ap.parse_args(argv)
@@ -132,6 +135,21 @@ def main(argv: list[str] | None = None) -> int:
             ok = lib.save()
             detail = "、".join(f"{n} 删 {c} 条" for n, c in sorted(removed.items()))
             print(f"已清理：{detail}（备份 {backup.name}，保存{'成功' if ok else '失败'}）")
+        print()
+
+    if args.prune:
+        removed = lib.prune_outliers()
+        if not removed:
+            print("没有离群样本，无需清理。")
+        else:
+            backup = lib.path.with_name(
+                lib.path.name + ".bak-" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+            shutil.copy2(lib.path, backup)
+            ok = lib.save()
+            detail = "、".join(f"{n} 删 {len(v)} 条留 {len(lib.vectors_of(n))} 条"
+                              for n, v in sorted(removed.items()))
+            print(f"已清理离群样本：{detail}（备份 {backup.name}，"
+                  f"保存{'成功' if ok else '失败'}）")
         print()
 
     report = inspect(lib, args.threshold)

@@ -104,18 +104,6 @@ def _resolve_assign():
     return assign_speakers
 
 
-def _read_audio(path: Path):
-    """读整场录音 wav → (float32 单声道波形, 采样率)。
-
-    soundfile 惰性导入：只在会后标注时加载，不拖慢窗口启动。
-    """
-    import soundfile as sf
-    audio, sample_rate = sf.read(str(path), dtype="float32", always_2d=False)
-    if getattr(audio, "ndim", 1) > 1:      # 意外立体声：取左声道（录制侧只写单声道）
-        audio = audio[:, 0]
-    return audio, int(sample_rate)
-
-
 
 def probe_groq(api_key: str, timeout: float = 6.0) -> tuple[str, str, bool]:
     """探测 Groq 是否可用：返回 (state, 文案, 是否可重试)。
@@ -238,7 +226,6 @@ OFFLINE_DIARIZED_DONE = "说话人标注完成，已更新逐字稿"
 OFFLINE_NO_AUDIO = "[提示] 未保存录音（SAVE_AUDIO=false），跳过会后说话人标注"
 # 快速认人（会后 1~3 分钟出结果）：不跑全量 pyannote 聚类，用发言回合的声纹向量
 # 在线聚类 + 认熟人。FAST_DIARIZE=false 时退回「先导出无名字产物，再后台跑全量标注」。
-FAST_DIARIZE_TIMEOUT = 900.0          # 兜底超时（89 分钟的会实测 2.6 分钟）
 FAST_DIARIZE_STATUS = "正在快速识别发言人（约 1~3 分钟，纪要会直接带名字）…"
 # 复核发言人式的「现场等结果」：回合级声纹（批量 + 常驻子进程）实测 16 分钟的会
 # 首次 25 秒（含模型加载）、之后 10 秒；逐句进度直接刷在状态栏上
@@ -1816,10 +1803,6 @@ class MainWindow(QMainWindow):
             return
         self._reexport_local(store, session.get("title") or "未命名会议",
                              session.get("started_at") or datetime.now())
-
-    def _auto_label_speakers(self) -> None:
-        """可选：按声音自动聚类分组（慢），完成后会自动打开标注窗口改名。"""
-        self._label_speakers_auto()
 
     def _label_speakers_last_session(self) -> None:
         """托盘菜单「复核发言人（听声音）」：和主界面按钮同一条路（可挑历史场次）。"""

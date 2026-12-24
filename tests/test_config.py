@@ -250,13 +250,13 @@ def test_close_to_tray_parsing(tmp_path, monkeypatch, value, expected):
 # ---------------------------------------------------------------------------
 
 def test_voiceprint_defaults(tmp_path, monkeypatch):
-    """不写这两项时默认开启、阈值 0.75（老 .env 无需改动）。"""
+    """不写这两项时默认开启、阈值 0.78（老 .env 无需改动）。"""
     _clean_env(monkeypatch)
     env = tmp_path / ".env"
     env.write_text("OPENCODE_API_KEY=sk-test123" + NL, encoding="utf-8")
     s = load_settings(env)
     assert s.voiceprint_enabled is True
-    assert s.voiceprint_threshold == pytest.approx(0.75)
+    assert s.voiceprint_threshold == pytest.approx(0.78)
 
 
 @pytest.mark.parametrize("value,expected", [
@@ -284,12 +284,12 @@ def test_voiceprint_threshold_parsing(tmp_path, monkeypatch, value, expected):
 
 @pytest.mark.parametrize("bad", ["abc", "0.75x", "", "nan", "inf", "0", "-0.5", "1.5"])
 def test_voiceprint_threshold_bad_value_falls_back(tmp_path, monkeypatch, bad):
-    """阈值是调参而非必需配置：写错/越界不该让程序起不来，回退 0.75。"""
+    """阈值是调参而非必需配置：写错/越界不该让程序起不来，回退 0.78。"""
     _clean_env(monkeypatch)
     env = tmp_path / ".env"
     env.write_text(NL.join(["OPENCODE_API_KEY=sk-test123",
                             f"VOICEPRINT_THRESHOLD={bad}"]), encoding="utf-8")
-    assert load_settings(env).voiceprint_threshold == pytest.approx(0.75)
+    assert load_settings(env).voiceprint_threshold == pytest.approx(0.78)
 
 
 # ---------------------------------------------------------------------------
