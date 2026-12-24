@@ -112,6 +112,7 @@ if not exist "models-seed\" goto MODELS_FETCH
 echo       models-seed\ found: copying (no download needed)
 if exist "models-seed\sense-voice" xcopy /E /I /Y /Q "models-seed\sense-voice" "models\sense-voice" >nul
 if exist "models-seed\huggingface" xcopy /E /I /Y /Q "models-seed\huggingface" "cache\huggingface" >nul
+if exist "models-seed\torch" xcopy /E /I /Y /Q "models-seed\torch" "cache\torch" >nul
 echo       models ready
 goto MODELS_OK
 

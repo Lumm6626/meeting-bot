@@ -288,3 +288,26 @@ OpenAI 兼容 LLM 接口 · python-docx
 
 MIT License，见 [LICENSE](LICENSE)。
 第三方模型遵循各自许可证（whisper 权重 MIT；pyannote 模型需在 HuggingFace 接受使用条款，不会被本仓库分发）。
+
+## 发给同事用（一键安装）
+
+同事那边只需要两步：**装 Python 3.12（勾 Add to PATH）→ 双击 `安装.bat`**，剩下全自动
+（建 venv、装依赖、填 key 向导、准备模型、建桌面快捷方式），约 5~10 分钟。
+（`安装.bat` 本身是纯 ASCII：cmd 会按系统代码页解码 .bat，中文写在里面在非中文系统会乱码；
+中文提示都由 Python 步骤打印。）
+
+打发布包（在你的开发机上）：
+
+```bash
+python scripts/make_release.py                     # 小包（≈1MB，同事装的时候联网下依赖/模型）
+python scripts/make_release.py --with-models-seed  # 带模型种子（≈720MB/zip 607MB，装的时候不用下模型）
+python scripts/make_release.py --with-wheels       # 带离线依赖 wheel（≈1.3GB，内网机器也能装）
+```
+
+产物在 `dist/meeting-bot/`（文件夹）与 `dist/meeting-bot-发布包.zip`（微信/邮件发这个）。
+包里 = git HEAD 的源码（**不带 `tests/`、不带 `.env`、不带 `声纹库.json`**）+ `安装.bat`
+（= `install.bat` 的中文文件名副本）+ `使用说明.txt`（`packaging/使用说明.txt`）+ `.env.example`。
+
+每个同事**各自填自己的 key**（配置向导写进他的 Windows 凭据管理器；`.env` 里不留明文）。
+`.env`、`声纹库.json`（生物特征）永远不要打包/分享。
+

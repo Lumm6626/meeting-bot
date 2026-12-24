@@ -112,7 +112,8 @@ def main(argv: list[str] | None = None) -> int:
     _git_archive(package)
 
     # 包里不带开发痕迹（测试 / 内部设计文档 / 探针图 / 任何声纹备份）
-    for drop in ("tests", "docs/superpowers", "_brand_probe.png", "_icon_probe.png"):
+    for drop in ("tests", "packaging", "docs/superpowers",
+                 "_brand_probe.png", "_icon_probe.png"):
         target = package / drop
         if target.is_dir():
             shutil.rmtree(target)

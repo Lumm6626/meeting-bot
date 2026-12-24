@@ -146,6 +146,9 @@ def main() -> int:
         "AUDIO_SOURCE=both",
         "SAVE_AUDIO=true",
         "OUTPUT_DIR=会议记录",
+        # 模型缓存都放本文件夹里（拷 U 盘/备份一起带走，也不占 C 盘）
+        f"HF_HOME={ROOT / 'cache' / 'huggingface'}",
+        f"TORCH_HOME={ROOT / 'cache' / 'torch'}",
         "# 国内网络下载 HuggingFace 模型走镜像（官方 CDN 常被墙）",
         "HF_ENDPOINT=https://hf-mirror.com",
     ]
