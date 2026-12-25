@@ -46,7 +46,7 @@ def test_push_keeps_tail_samples_between_chunks(monkeypatch):
 
     class _ZeroModel:
         def __call__(self, chunk, sr):
-            recorded.append(chunk.numpy().copy())
+            recorded.append(np.asarray(chunk).copy())
             return 0.0
 
     monkeypatch.setattr("meeting_bot.vad.load_silero_vad", lambda: _ZeroModel())

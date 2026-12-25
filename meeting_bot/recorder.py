@@ -15,11 +15,11 @@ from typing import Callable
 import numpy as np
 import soundfile as sf
 
-from .asr import ASREngine, CloudASREngine, SenseVoiceEngine
+from .asr import CloudASREngine, SenseVoiceEngine
 from .asr_deepgram import DeepgramASREngine
 from .capture import SOURCE_BOTH, AudioCapture
 from .config import ConfigError, Settings
-from .diarization import Diarizer, assign_speakers
+from .speaker_assign import assign_speakers
 from .transcript import Segment, TranscriptStore
 from .translator import TranslationError, Translator
 from .vad import UtteranceBuffer
@@ -36,10 +36,6 @@ AUDIO_SINK_DIR = ".recording"   # 录音落盘目录（与 JSONL 日志同处，
 AUDIO_SINK_SAMPLE_RATE = 16000  # 与采集/识别/pyannote 统一（wav 内嵌此采样率）
 # 分轨文件名后缀（与混音 wav 同目录同名）：rec_x.wav → rec_x.loopback.wav / rec_x.mic.wav
 SIDE_TRACKS = (("loopback", ".loopback.wav"), ("mic", ".mic.wav"))
-DIARIZE_INTERVAL = 60.0       # 每 60 秒跑一次说话人聚类
-DIARIZE_WINDOW = 300.0        # 每次只处理最近 5 分钟音频（滑动窗口，避免长会 O(T²) 重算）
-DIARIZE_BUFFER_SECONDS = DIARIZE_WINDOW + 60.0  # 滚动缓冲上限 = 窗口 + 一轮余量（防内存无上限增长）
-DIARIZE_JOIN_TIMEOUT = 180.0  # stop() 等说话人标注线程收尾的上限
 PRODUCER_DONE_TIMEOUT = 10.0  # stop() 等主循环完成尾部 flush 的上限
 TRANSLATE_DRAIN_TIMEOUT = 20.0  # stop() 等翻译 worker 排空退出的上限
 TRANSLATE_POLL_TIMEOUT = 0.5  # 翻译 worker 队列轮询间隔
@@ -100,9 +96,8 @@ class Recorder:
 
     def __init__(self, settings: Settings, session_id: str = "",
                  capture: AudioCapture | None = None,
-                 asr: ASREngine | None = None,
+                 asr: CloudASREngine | None = None,
                  translator: Translator | None = None,
-                 diarizer: Diarizer | None = None,
                  audio_source: str = SOURCE_BOTH,
                  store: TranscriptStore | None = None):
         """audio_source 只在 capture 为 None（自行建捕获）时生效：
@@ -121,7 +116,11 @@ class Recorder:
         self._session_id = session_id or datetime.now().strftime("%Y%m%d_%H%M%S")
         self._audio_source = audio_source
         # 识别 provider：local / sensevoice（本地子进程）/ groq / deepgram（云端）
-        self._asr_provider = (getattr(settings, "asr_provider", "local") or "local").strip().lower()
+        provider = (getattr(settings, "asr_provider", "sensevoice")
+                    or "sensevoice").strip().lower()
+        if provider == "local":       # 老配置别名：本地引擎现在只有 SenseVoice
+            provider = "sensevoice"
+        self._asr_provider = provider
         # 云端失败后的回退链（整场只降级一次，首次降级时才算）：默认 deepgram →
         # groq → sensevoice → local；groq → local（历史行为）；可用 ASR_FALLBACK 显式指定
         self._fallback_queue: list[str] | None = None
@@ -137,7 +136,6 @@ class Recorder:
             pass
         self._asr = asr
         self._translator = translator
-        self._diarizer = diarizer
         self._store = store if store is not None else TranscriptStore()
         self._events: list[SegmentEvent] = []
         # 译文填充后的「原地更新」通道（两阶段显示）：与 _events 分离，
@@ -154,7 +152,6 @@ class Recorder:
         self._worker_done = threading.Event()   # 翻译 worker 已退出（排空完成）
         self._running = threading.Event()       # 主循环是否在跑（start 时 set、退出时 clear）
         self._translate_thread: threading.Thread | None = None
-        self._diarize_thread: threading.Thread | None = None
         self._translate_queue: Queue[Segment] = Queue()
         # --- 识别批处理（替代逐句识别）---
         # whisper 每次 transcribe 有 ~10s 固定开销（30s 窗口 padding）：逐句识别 RTF 高达
@@ -180,18 +177,6 @@ class Recorder:
         # _emit_once 的记账锁：识别线程（原文 emit）与 stop()（兜底补发）会并发处理
         # 同一 seq，「检查 + 记账」必须原子，否则两者都判定「未发过」→ 重复 emit（审查 Minor-1）
         self._emit_lock = threading.Lock()
-        self._diarize_audio: list[np.ndarray] = []
-        # 已被 _trim_diarize_buffer 裁掉的样本数：滑动窗口的绝对时间原点
-        self._diarize_base = 0
-        # 已 append 的块数（只增不减）：标注线程用它判断「有无新增音频」。
-        # 不能用 len(_diarize_audio) 当判据 —— 稳态下每轮 append 1 块、trim 又丢 1 块，
-        # 块数恒定 → 门控从首个稳态 tick 起永远判定「无新音频」→ 说话人标注永久停摆
-        # （录制 6-7 分钟、缓冲进入裁剪稳态后开始，最终复审 N-1）。
-        self._diarize_appended = 0
-        # 缓冲的写（主循环 append + trim）与读（标注线程快照 + base）必须原子：
-        # 否则 list() 快照与读 _diarize_base 之间被插队 append+trim，base 会多记本次
-        # 被裁样本 → 窗口绝对起点每次后移一个块累积漂移（最终复审 N-2）。
-        self._diarize_lock = threading.Lock()
         # --- 录制落盘（SAVE_AUDIO）：会后离线标注说话人需要整场音频 ---
         # 写失败只降级为「本场不存音频」：磁盘满/权限问题不能反噬录制本身。
         self._audio_sink: sf.SoundFile | None = None
@@ -306,7 +291,7 @@ class Recorder:
     def audio_path(self) -> Path | None:
         """本场录音文件（SAVE_AUDIO=false / 写失败 / 未配置目录时为 None）。
 
-        会后离线说话人标注读它跑 pyannote（见 app.py 的 _offline_diarize_worker）。
+        会后「快速分说话人」读它算声纹（见 app.py 的 _fast_diarize_store）。
         """
         return self._audio_path
 
@@ -422,8 +407,7 @@ class Recorder:
         self._fallback_queue = None       # 回退链重新算（上一场可能已耗完）
         if getattr(self._asr, "_closing", False):
             self._asr = None              # 上一场 close() 过的引擎（终态）不能再用
-        logger.info("录制开始：title=%r provider=%s whisper_model=%s",
-                    title, self._asr_provider, getattr(self._settings, "whisper_model", ""))
+        logger.info("录制开始：title=%r provider=%s", title, self._asr_provider)
         self._say("开始录制（等待语音…）")
         self._producer_done.clear()
         self._worker_done.clear()
@@ -434,9 +418,6 @@ class Recorder:
         self._asr_thread.start()
         self._translate_thread = threading.Thread(target=self._translate_worker, daemon=True)
         self._translate_thread.start()
-        if self._diarizer:
-            self._diarize_thread = threading.Thread(target=self._diarize_worker, daemon=True)
-            self._diarize_thread.start()
         self._main_loop()
 
     def _main_loop(self) -> None:
@@ -454,10 +435,6 @@ class Recorder:
                     continue
                 if chunk is None:
                     break        # 结束哨兵：采集已停止
-                with self._diarize_lock:
-                    self._diarize_audio.append(chunk)
-                    self._diarize_appended += 1
-                    self._trim_diarize_buffer()
                 self._write_audio(chunk)      # 整场落盘（失败自动降级）
                 for offset, utterance in buf.push(chunk):
                     self._enqueue_asr(offset, utterance)
@@ -548,60 +525,37 @@ class Recorder:
             return self._asr.transcribe(audio, should_stop=self._stop.is_set)
         return self._asr.transcribe(audio)
 
-    def _local_model_cached(self) -> bool:
-        """本地 whisper 模型是否已在缓存里（决定停止后回退要不要加载模型）。"""
-        import os
-        from pathlib import Path
-
-        name = getattr(self._settings, "whisper_model", "small") or "small"
-        roots = []
-        hf_home = os.getenv("HF_HOME")
-        if hf_home:
-            roots.append(Path(hf_home) / "hub")
-        roots.append(Path.home() / ".cache" / "huggingface" / "hub")
-        for root in roots:
-            try:
-                if any(p.is_dir() and p.name.endswith(f"faster-whisper-{name}")
-                       for p in root.glob("models--*faster-whisper-*")):
-                    return True
-            except OSError:
-                continue
-        return False
 
     def _make_asr_engine(self):
         """按当前 provider 惰性构造识别引擎（首批语句到来时调用）。
 
         - groq / deepgram：云端 client（低延迟；都接管 on_notice 把配额/额度提示
           投到状态栏）
-        - sensevoice：sherpa-onnx SenseVoice 子进程（无配额，本机实测 RTF≈0.12
-          → 逐句秒级出字幕）
-        - local：faster-whisper 子进程（批处理；本机 CPU 每次调用 ~10 秒固定开销）
-        本地引擎一律住在 asr_worker 子进程里：本进程不加载 CTranslate2 / onnx 模型
-        （在 Qt 进程里加载 CTranslate2 会段错误，见 asr.py 开头说明）。
+        - sensevoice（或老配置里的 local）：sherpa-onnx SenseVoice 子进程（无配额，
+          本机实测 RTF≈0.12 → 逐句秒级出字幕）
+        本地引擎一律住在 asr_worker 子进程里：本进程不加载 onnx 模型。
         """
         provider = self._asr_provider
         if provider == "groq":
             return CloudASREngine(self._settings, on_notice=self._say)
         if provider == "deepgram":
             return DeepgramASREngine(self._settings, on_notice=self._say)
-        if provider == "sensevoice":
-            return SenseVoiceEngine(self._settings)
-        return ASREngine(self._settings)
+        return SenseVoiceEngine(self._settings)
 
     def _fallback_candidates(self) -> list[str]:
         """云端失败后的回退顺序（ASR_FALLBACK 可配；不配用内置默认链）。
 
-        deepgram → groq → sensevoice → local：先把另一家云试了（免费额度大），
-        再退本地 SenseVoice（无配额、秒级），最后才是本地 whisper 批处理。
-        groq → local：历史行为（免费额度只剩 100 次/天，且接续的本地传统上就是 whisper）。
+        deepgram → groq → sensevoice：先把另一家云试了（免费额度大），
+        再退本地 SenseVoice（无配额、秒级）。``local`` 是老配置的别名，按 sensevoice 处理。
         """
         raw = (getattr(self._settings, "asr_fallback", "") or "").strip()
         if raw:
             items = [p.strip().lower() for p in raw.split(",") if p.strip()]
         elif self._asr_provider == "deepgram":
-            items = ["groq", "sensevoice", "local"]
+            items = ["groq", "sensevoice"]
         else:
-            items = ["local"]
+            items = ["sensevoice"]
+        items = ["sensevoice" if p == "local" else p for p in items]   # 老配置别名
         return [p for p in items if p != self._asr_provider]
 
     def _fallback_to_local(self) -> bool:
@@ -626,14 +580,6 @@ class Recorder:
         last_error: Exception | None = None
         while self._fallback_queue:
             candidate = self._fallback_queue.pop(0)
-            if (candidate == "local" and self._stop.is_set()
-                    and not self._local_model_cached()):
-                # 已收到停止信号、本地 whisper 模型又没缓存：此刻加载要下载几百 MB
-                # （几十秒到几分钟），会把「点结束」变成界面卡死 → 跳过这个候选。
-                # （模型已在缓存时仍必须回退：短会收尾批往往是唯一的一批，
-                #   放弃回退就等于整场没字幕——线上实测踩到过。）
-                logger.info("不回退 local：已收到停止信号且本地模型未缓存")
-                continue
             # 先落状态再构造：构造若抛异常，也不能再次进入回退分支（防重复告警/重试）
             self._asr_provider = candidate
             self._asr_fallback_used = True
@@ -664,7 +610,7 @@ class Recorder:
         self._asr = None
         self._asr_engine_error_said = True
         logger.error("识别引擎回退失败：%s", last_error)
-        if self._asr_provider == "local":
+        if self._asr_provider == "sensevoice":
             self._say(f"[警告] 本地识别引擎无法启动，本场不再有字幕：{last_error}")
         else:
             self._say(f"[警告] 识别引擎回退均失败，本场不再有字幕：{last_error}")
@@ -778,7 +724,7 @@ class Recorder:
 
         为什么读 store 而不在 worker 里另存滚动缓冲：store 是唯一事实源、天然按
         seq 有序，worker 与 stop() 都能复用；``segments()`` 返回副本（``list(...)``），
-        与 ``_globalize_spans`` / ``_diarize_worker`` 的既有读法一样是线程安全的。
+        与其它读 store 的地方一样是线程安全的。
 
         优先取「已有译文的语句」：译文里已固化的术语 / 人名才是要统一的锚点；
         前几句都还没译出来时退回全部更早语句 —— 原文本身也能帮模型纠正口音错字。
@@ -935,51 +881,7 @@ class Recorder:
         finally:
             self._worker_done.set()
 
-    def _trim_diarize_buffer(self) -> None:
-        """裁剪滚动缓冲：只保留最近 DIARIZE_BUFFER_SECONDS 秒音频。
 
-        长会（1 小时 ≈ 0.5G 样本）不裁剪则内存无上限增长，且每轮 diarize 都要
-        np.concatenate 全量音频（O(T²) 拷贝）。裁剪后缓冲恒定，concatenate 也只处理
-        窗口量级；被裁掉的样本数记入 _diarize_base，保证窗口起点仍是绝对时间轴。
-        """
-        total = sum(len(a) for a in self._diarize_audio)
-        limit = int(DIARIZE_BUFFER_SECONDS * 16000)
-        if total <= limit:
-            return
-        excess = total - limit
-        kept: list[np.ndarray] = []
-        for a in self._diarize_audio:
-            if excess <= 0:
-                kept.append(a)
-                continue
-            if len(a) <= excess:
-                excess -= len(a)
-            else:
-                kept.append(a[excess:])
-                excess = 0
-        self._diarize_audio = kept
-        self._diarize_base += total - limit
-
-    def _take_diarize_window(self) -> tuple[np.ndarray, float]:
-        """取最近 DIARIZE_WINDOW 秒音频，返回 (窗口音频, 窗口起点绝对秒数)。
-
-        长会每次对全量累积音频重跑 pyannote 是 O(T²)；只喂滑动窗口后单次开销恒定。
-        """
-        n = int(DIARIZE_WINDOW * 16000)
-        # 快照与 base 必须同一临界区读取：主循环 append+trim 若插在两者之间，
-        # base 会多记本次被裁样本 → 窗口绝对起点后移（N-2）。concatenate 与切片
-        # 放锁外（base 已固化，纯本地数据），避免长时间持锁拖住主循环。
-        with self._diarize_lock:
-            chunks = list(self._diarize_audio)  # 快照：主循环可能正在 append
-            base = self._diarize_base
-        if not chunks:
-            return np.zeros(0, dtype=np.float32), 0.0
-        audio = np.concatenate(chunks)
-        total = len(audio)
-        if total > n:
-            audio = audio[total - n:]
-        # 绝对起点 = 已被裁掉的样本 + 本次窗口前的样本（_diarize_base 是裁剪记账）
-        return audio, (base + (total - len(audio))) / 16000.0
 
     def _next_speaker_num(self) -> int:
         """下一个可用的全局说话人编号 = 现有标签最大数字后缀 + 1。"""
@@ -990,62 +892,7 @@ class Recorder:
                 best = max(best, int(m.group(1)))
         return best + 1
 
-    def _globalize_spans(self, spans: list[tuple[float, float, str]], base: float
-                         ) -> list[tuple[float, float, str]]:
-        """把窗口内 (相对时间, 局部标签) 的 spans 换成 (绝对时间, 全局标签)。
 
-        pyannote 的 SPEAKER_xx 只在单次窗口内自洽、跨窗口会换标签，必须用重叠区
-        旧全局标签投票映射；映射不到的局部标签视为新说话人，分配新全局标签。
-        """
-        abs_spans = [(s + base, e + base, lbl) for s, e, lbl in spans]
-        prev_labeled = [(seg.start, seg.end, seg.speaker)
-                        for seg in self._store.segments()
-                        if seg.speaker and seg.start >= base]
-        mapping = map_local_labels(prev_labeled, abs_spans, base)
-        next_num = self._next_speaker_num()
-        for lbl in dict.fromkeys(lbl for _, _, lbl in abs_spans):
-            if lbl in mapping:
-                continue
-            # 只分配、不注册：该标签最终是否真有语句落上，由随后的 assign_speakers 决定。
-            # 若在此无条件 register_label，与语句重叠 <30% 的短 turn 会注册出无人使用的
-            # 「幽灵说话人」（纪要列出幽灵发言人、编号被顶高）——审查 N1。
-            # 真正的注册在 _diarize_worker 末尾遍历「有 speaker 的语句」时完成。
-            mapping[lbl] = f"SPEAKER_{next_num:02d}"
-            next_num += 1
-        return [(s, e, mapping[lbl]) for s, e, lbl in abs_spans]
-
-    def _diarize_worker(self) -> None:
-        if not self._diarizer:
-            return
-        last_n = 0
-        while not self._stop.is_set():
-            # _stop.wait 代替 time.sleep：stop() 时立即醒来，不必等满一个周期
-            if self._stop.wait(DIARIZE_INTERVAL):
-                break
-            # 判据必须是单调递增的「已 append 块数」：裁剪稳态下块数恒定，
-            # 用 len() 比较会让标注从首个稳态 tick 起永久停摆（N-1）。
-            if not self._diarize_audio or self._diarize_appended == last_n:
-                continue
-            last_n = self._diarize_appended
-            audio, base = self._take_diarize_window()
-            try:
-                spans = self._diarizer.label(audio)
-                # label() 成功后的映射 / 分配 / 注册同样不能抛穿：异常会杀死标注线程，
-                # 此后整场会议再无说话人标注，且本轮注册全部丢失（审查 Minor-3）。
-                mapped_spans = self._globalize_spans(spans, base)
-                # assign_speakers 直接改 seg.speaker（不经过 store）：先拍快照，
-                # 只把「本轮真正变了」的标签写进日志，避免每 60 秒重写全部语句
-                before = {seg.seq: seg.speaker for seg in self._store.segments()}
-                assign_speakers(self._store.segments(), mapped_spans)
-                for seg in self._store.segments():
-                    if seg.speaker:
-                        self._store.register_label(seg.speaker)
-                        if before.get(seg.seq) != seg.speaker:
-                            self._store.update(seg.seq, speaker=seg.speaker)
-                self._say(f"已识别说话人：{len(self._store.speakers())} 人")
-            except Exception as e:
-                self._say(f"[警告] 说话人标注失败：{e}")
-                continue
 
     def stop(self) -> None:
         """收尾（外层只管把录音文件与本地识别子进程收干净，异常也收）。
@@ -1119,13 +966,6 @@ class Recorder:
                 # 否则放弃分支会让未 emit 的语句永久丢失（N2 回归）。
                 self._emit_once(seg)
 
-        # 尾部：等说话人标注线程收尾（把手上这一轮窗口跑完即退出）。
-        # 当前线程就是标注线程时不 join 自己；未启动（无 diarizer）则跳过。
-        diar = self._diarize_thread
-        if diar is not None and diar is not threading.current_thread() and diar.is_alive():
-            diar.join(timeout=DIARIZE_JOIN_TIMEOUT)
-            if diar.is_alive():
-                self._say(f"[警告] 说话人标注线程未在 {DIARIZE_JOIN_TIMEOUT:.0f} 秒内退出")
 
     def _close_asr_engine(self) -> None:
         """收掉本地识别子进程（幂等）：整场结束不该留一个抱着模型的孤儿进程。

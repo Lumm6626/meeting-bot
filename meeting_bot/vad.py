@@ -1,10 +1,52 @@
 # -*- coding: utf-8 -*-
-"""语句切分：silero-vad 检测语音边界，输出完整语句音频。"""
+"""语句切分：silero-vad（ONNX）检测语音边界，输出完整语句音频。
+
+2026-12-25：silero-vad 的 pip 包会把 torch 拖进来（1.2GB）；这里直接用
+onnxruntime 跑同一份 ``silero_vad.onnx``（模型放 models/silero-vad/，2.3MB），
+状态机就是 silero v5 的 state(2,1,128) + 64 采样 context，逐帧（512@16k）出概率。
+"""
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
-import torch
-from silero_vad import load_silero_vad
+
+from .config import PROJECT_ROOT
+
+SILERO_ONNX = Path(PROJECT_ROOT) / "models" / "silero-vad" / "silero_vad.onnx"
+
+
+class _SileroOnnx:
+    """silero-vad v5 的 ONNX 推理（等价于 silero_vad.OnnxWrapper，但不依赖 torch）。"""
+
+    def __init__(self, path: Path) -> None:
+        import onnxruntime
+
+        opts = onnxruntime.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        self._session = onnxruntime.InferenceSession(
+            str(path), providers=["CPUExecutionProvider"], sess_options=opts)
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, 64), dtype=np.float32)
+
+    def __call__(self, frame: np.ndarray, sample_rate: int = 16000) -> float:
+        x = np.concatenate(
+            [self._context, np.asarray(frame, dtype=np.float32).reshape(1, -1)], axis=1)
+        out, state = self._session.run(None, {
+            "input": x, "state": self._state,
+            "sr": np.array(int(sample_rate), dtype="int64")})
+        self._state = state
+        self._context = x[:, -64:]
+        return float(np.asarray(out).reshape(-1)[0])
+
+
+def load_silero_vad():
+    """加载 silero VAD（ONNX，需要 models/silero-vad/silero_vad.onnx）。"""
+    if not SILERO_ONNX.is_file():
+        raise FileNotFoundError(
+            f"silero VAD 模型缺失：{SILERO_ONNX}（跑 scripts/fetch_models.py 下载）")
+    return _SileroOnnx(SILERO_ONNX)
 
 SAMPLE_RATE = 16000
 FRAME = 512                      # silero 单帧样本数 @16k
@@ -68,7 +110,7 @@ class UtteranceBuffer:
         n = len(arr) // FRAME * FRAME
         for i in range(0, n, FRAME):
             frame = arr[i:i + FRAME]
-            prob = float(self._model(torch.from_numpy(frame), self.sample_rate))
+            prob = float(self._model(frame, self.sample_rate))
             self._frames.append(frame)
             self._probs.append(prob)
         self._pending = arr[n:].copy()        # 余样留到下一次 push，不丢不偏移

@@ -319,27 +319,6 @@ class _WorkerClient:
             pass
 
 
-class ASREngine(_WorkerClient):
-    """本地 faster-whisper 识别（子进程承载，本进程不碰 CTranslate2）。
-
-    接口与 CloudASREngine 对齐：``transcribe(audio, sample_rate=16000) -> list[Segment]``；
-    另有 ``close()`` 收掉子进程（Recorder.stop() 调用）。
-
-    本机实测：small int8 每次调用有 ~10 秒固定开销（批处理可用，逐句太慢）；
-    需要低延迟的本地场景用 SenseVoiceEngine。
-    """
-
-    def __init__(self, settings: Settings, *, model_name: str | None = None,
-                 spawn: Callable[[str], subprocess.Popen] | None = None):
-        self._settings = settings
-        name = (model_name
-                or getattr(settings, "whisper_model", "small") or "small")
-        self._model_name = name
-        if spawn is not None:
-            runner = lambda: spawn(name)          # 测试注入：spawn(model_name)
-        else:
-            runner = lambda: _spawn_asr_worker("--engine", "whisper", "--model", str(name))
-        super().__init__(runner, label=f"本地识别子进程（whisper:{name}）")
 
 
 class SenseVoiceEngine(_WorkerClient):

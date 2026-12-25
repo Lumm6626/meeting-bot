@@ -6,7 +6,7 @@
     python scripts/migrate_keys_to_keyring.py 其他.env
 
 行为：
-1. 读取 .env 中 OPENCODE_API_KEY / GROQ_API_KEY / HF_TOKEN 的非空值；
+1. 读取 .env 中 OPENCODE_API_KEY / GROQ_API_KEY / DEEPGRAM_API_KEY 的非空值；
 2. 逐项写入凭据管理器（服务名 ``meeting-bot``）；
 3. 全部写成功 → 把这些变量在 .env 里置空，并在其上方加注释说明；
 4. 打印摘要。**幂等**：值已为空 / 已迁移时不做任何改动，可反复运行。

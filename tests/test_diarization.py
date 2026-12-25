@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-from meeting_bot.diarization import assign_speakers
+from meeting_bot.speaker_assign import assign_speakers
 from meeting_bot.transcript import Segment
 
 

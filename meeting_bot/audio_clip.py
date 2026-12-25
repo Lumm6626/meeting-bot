@@ -556,8 +556,11 @@ class ClipPlayer:
         起不来就当场标死主路、写日志、把后端切到备用路 —— 这样用户第一次点下去
         走的就是能出声的那条。返回「现在点下去能不能出声」。
         """
-        if self._dead:
-            return _load_winsound() is not None
+        if self._dead:                      # 主路已经判死：能出声的就只剩备用路
+            available = _load_winsound() is not None
+            if available:
+                self.backend = "winsound"
+            return available
         with self._lock:
             stream = self._stream
         if stream is None:

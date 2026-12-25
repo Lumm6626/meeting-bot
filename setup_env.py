@@ -87,23 +87,15 @@ def main() -> int:
     if asr == "sensevoice":
         fallback = ""
 
-    print("\n③ 说话人区分 / 声纹认人（可选，需要 HuggingFace 账号）：")
-    print("  不填也能用（只是逐字稿里没有「谁说的」）。要填的话：")
-    print("  1) 注册 huggingface.co → Settings → Access Tokens → 新建 token(hf_ 开头)")
-    print("  2) 在模型页点 Agree 接受协议（三个都要点）：")
-    print("     https://huggingface.co/pyannote/speaker-diarization-3.1")
-    print("     https://huggingface.co/pyannote/segmentation-3.0")
-    print("     https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM")
-    hf_token = ask("HuggingFace token（hf_ 开头，直接回车跳过）")
-    if hf_token:
-        print("  已填：安装完成后「会后快速认人 + 复核发言人（听录音段确认）」就能用")
+    print("\n③ 说话人区分 / 声纹认人：不用配！")
+    print("  声纹模型（CAM++ 28MB）安装脚本会自动下载，不需要 HuggingFace 账号。")
+    print("  逐字稿里「谁说的」+ 复核发言人（听一段录音确认）装完就能用。")
     # ---- 密钥写入 Windows 凭据管理器（三处：翻译 / Groq / HF）----
     # 空值也调用一次：清空旧凭据（删条目），避免「向导里留空、程序仍用旧 key」。
     secrets = (
         ("opencode_api_key", api_key),
         ("groq_api_key", groq_key),
         ("deepgram_api_key", deepgram_key),
-        ("hf_token", hf_token),
     )
     keyring_ok = True
     for name, value in secrets:
@@ -126,30 +118,23 @@ def main() -> int:
     lines += [
         f"TRANSLATE_MODEL={translate_model}",
         f"MINUTES_MODEL={minutes_model}",
-        "WHISPER_MODEL=small",
         f"ASR_PROVIDER={asr}",
         f"ASR_FALLBACK={fallback}",
     ]
     for env_name, secret_value in (("GROQ_API_KEY", groq_key),
-                                   ("DEEPGRAM_API_KEY", deepgram_key),
-                                   ("HF_TOKEN", hf_token)):
+                                   ("DEEPGRAM_API_KEY", deepgram_key)):
         if keyring_ok:
             lines += [f"# {env_name}：{KEYRING_HINT}", f"{env_name}="]
         else:
             lines.append(f"{env_name}={secret_value}")
     lines += [
-        # 开会时的实时标注很慢（CPU 跑不动实时），默认关；会后离线快速认人默认开
-        "DIARIZE_ENABLED=false",
-        f"OFFLINE_DIARIZE={'true' if hf_token else 'false'}",
-        f"FAST_DIARIZE={'true' if hf_token else 'false'}",
+        # 会后快速分人（ONNX 声纹，十几秒）默认开；声纹库默认开
+        "FAST_DIARIZE=true",
         "VOICEPRINT_ENABLED=true",
         "AUDIO_SOURCE=both",
         "SAVE_AUDIO=true",
         "OUTPUT_DIR=会议记录",
-        # 模型缓存都放本文件夹里（拷 U 盘/备份一起带走，也不占 C 盘）
-        f"HF_HOME={ROOT / 'cache' / 'huggingface'}",
-        f"TORCH_HOME={ROOT / 'cache' / 'torch'}",
-        "# 国内网络下载 HuggingFace 模型走镜像（官方 CDN 常被墙）",
+        "# 下载 SenseVoice 模型走镜像（官方 CDN 常被墙）",
         "HF_ENDPOINT=https://hf-mirror.com",
     ]
 

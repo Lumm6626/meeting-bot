@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import base64
+import dataclasses
 import json
 import sys
 import threading
@@ -8,12 +9,12 @@ import types
 
 import numpy as np
 
-from meeting_bot.asr import ASREngine, ASREngineError
+from meeting_bot.asr import ASREngineError, SenseVoiceEngine
 
 
 def _settings():
     from meeting_bot.config import Settings
-    return Settings("https://x", "sk-test", "m1", "m2", "medium", "", None, None)
+    return Settings("https://x", "sk-test", "m1", "m2", None, None)
 
 
 _FAKE_WORKER = r'''
@@ -41,30 +42,38 @@ for line in sys.stdin:
 
 
 def _spawn_fake_worker(tmp_path):
-    """造一个「假识别子进程」的启动器：先写脚本，再像真启动器一样 Popen 它。"""
+    """造一个「假识别子进程」的启动器：先写脚本，再像真启动器一样 Popen 它。
+
+    同时造一份假 SenseVoice 模型文件（构造函数会检查模型在不在）。
+    """
     import subprocess
 
     script = tmp_path / "fake_asr_worker.py"
     script.write_text(_FAKE_WORKER, encoding="utf-8")
-    seen_models: list[str] = []
+    model_dir = tmp_path / "sense-voice"
+    model_dir.mkdir(exist_ok=True)
+    (model_dir / "model.int8.onnx").write_bytes(b"0")
+    (model_dir / "tokens.txt").write_text("a\n", encoding="utf-8")
+    seen: list[int] = []
 
-    def spawn(model_name):
-        seen_models.append(model_name)
+    def spawn():
+        seen.append(1)
         return subprocess.Popen(
             [sys.executable, str(script)], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", bufsize=1)
 
-    return spawn, seen_models
+    settings = dataclasses.replace(_settings(), sense_voice_model_dir=str(model_dir))
+    return spawn, seen, settings
 
 
 def test_local_engine_talks_to_worker_subprocess(tmp_path):
     """本地引擎**不在本进程碰模型**：把 PCM 交给子进程，把段映射回 Segment。"""
-    spawn, seen_models = _spawn_fake_worker(tmp_path)
-    engine = ASREngine(_settings(), spawn=spawn)
+    spawn, seen_models, settings = _spawn_fake_worker(tmp_path)
+    engine = SenseVoiceEngine(settings, spawn=spawn)
     try:
         segs = engine.transcribe(np.zeros(16000, dtype=np.float32))
-        assert seen_models == ["medium"]          # 模型名透传给子进程
+        assert len(seen_models) == 1               # 子进程只起一次
         assert [(s.start, s.end, s.text, s.lang) for s in segs] == [
             (0.0, 1.5, "n=16000", "en")]        # PCM 真的过去了（16000 个采样）
         assert engine.transcribe(np.zeros(3200, dtype=np.float32))[0].text == "n=3200"
@@ -75,8 +84,8 @@ def test_local_engine_talks_to_worker_subprocess(tmp_path):
 
 def test_local_engine_restarts_after_worker_death(tmp_path):
     """子进程当场死亡（段错误/被杀）只当这一批失败；下一批自动重启，不用人工介入。"""
-    spawn, seen_models = _spawn_fake_worker(tmp_path)
-    engine = ASREngine(_settings(), spawn=spawn)
+    spawn, seen_models, settings = _spawn_fake_worker(tmp_path)
+    engine = SenseVoiceEngine(settings, spawn=spawn)
     try:
         engine.transcribe(np.zeros(1600, dtype=np.float32))
         with pytest.raises(ASREngineError, match="异常退出"):
@@ -91,8 +100,8 @@ def test_local_engine_restarts_after_worker_death(tmp_path):
 
 def test_local_engine_wraps_worker_error(tmp_path):
     """子进程报错（ok=false）→ ASREngineError（带原因），不把调用方弄死。"""
-    spawn, _ = _spawn_fake_worker(tmp_path)
-    engine = ASREngine(_settings(), spawn=spawn)
+    spawn, _, settings = _spawn_fake_worker(tmp_path)
+    engine = SenseVoiceEngine(settings, spawn=spawn)
     try:
         with pytest.raises(ASREngineError, match="模型炸了"):
             engine.transcribe(np.zeros(160, dtype=np.float32), sample_rate=9999)
@@ -104,8 +113,8 @@ def test_local_engine_wraps_worker_error(tmp_path):
 
 def test_local_engine_close_is_idempotent(tmp_path):
     """close() 可重复调（Recorder.stop() 与退出路径都会调），且是终态。"""
-    spawn, seen = _spawn_fake_worker(tmp_path)
-    engine = ASREngine(_settings(), spawn=spawn)
+    spawn, seen, settings = _spawn_fake_worker(tmp_path)
+    engine = SenseVoiceEngine(settings, spawn=spawn)
     engine.transcribe(np.zeros(160, dtype=np.float32))
     engine.close()
     engine.close()                                   # 幂等
@@ -118,8 +127,8 @@ def test_local_engine_close_is_idempotent(tmp_path):
 
 def test_local_engine_close_does_not_wait_for_stuck_worker(tmp_path):
     """识别线程还持着锁（卡在等子进程）：close() 不能无限等 —— 2 秒拿不到锁就强杀。"""
-    spawn, _ = _spawn_fake_worker(tmp_path)
-    engine = ASREngine(_settings(), spawn=spawn)
+    spawn, _, settings = _spawn_fake_worker(tmp_path)
+    engine = SenseVoiceEngine(settings, spawn=spawn)
     engine.transcribe(np.zeros(160, dtype=np.float32))
     engine._lock.acquire()                    # 模拟 transcribe 正在持锁等响应
     try:
@@ -217,8 +226,8 @@ def _cloud_settings(**overrides):
     """云端模式 Settings（关键字构造：新增字段带默认值，不影响既有位置参数用法）。"""
     from meeting_bot.config import Settings
     base = dict(opencode_base_url="https://x", opencode_api_key="sk-test",
-                translate_model="m1", minutes_model="m2", whisper_model="medium",
-                hf_token="", output_dir=None, root=None,
+                translate_model="m1", minutes_model="m2",
+                output_dir=None, root=None,
                 groq_api_key="gsk_test", asr_provider="groq")
     base.update(overrides)
     return Settings(**base)
@@ -597,7 +606,7 @@ def test_cloud_engine_uses_configurable_model_language_prompt(monkeypatch):
             self.audio = type("A", (), {"transcriptions": _FakeCreate()})()
 
     monkeypatch.setattr("meeting_bot.asr.openai.OpenAI", lambda **kw: _FakeClient(**kw))
-    s = S("https://x", "sk-test", "m1", "m2", "small", "", None, None,
+    s = S("https://x", "sk-test", "m1", "m2", None, None,
           groq_api_key="gsk_test", asr_provider="groq",
           groq_asr_model="whisper-large-v3", asr_language="en",
           asr_prompt="allergy clinic, immunotherapy")

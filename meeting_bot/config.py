@@ -28,7 +28,6 @@ SECRET_ITEMS = (
     ("opencode_api_key", "OPENCODE_API_KEY"),
     ("groq_api_key", "GROQ_API_KEY"),
     ("deepgram_api_key", "DEEPGRAM_API_KEY"),
-    ("hf_token", "HF_TOKEN"),
 )
 
 # 识别引擎：
@@ -53,8 +52,6 @@ class Settings:
     opencode_api_key: str
     translate_model: str
     minutes_model: str
-    whisper_model: str
-    hf_token: str
     output_dir: Path
     root: Path
     # 以下两项带默认值，必须排在最后：既有代码用位置参数构造 Settings
@@ -65,10 +62,6 @@ class Settings:
     # 本地模式攒批阈值：None = 用 recorder.py 里的模块默认值（30.0 / 35.0）
     asr_batch_seconds: float | None = None
     asr_batch_max_wait: float | None = None
-    # 实时说话人标注（录制期间每 60 秒跑一轮）：本机 CPU 慢于实时 1.3~1.8 倍，
-    # 标签会迟到数分钟且全程占用 CPU，故 .env.example 里默认 **关闭**
-    # （DIARIZE_ENABLED=false）。能力保留：置 true 即恢复实时标注。
-    diarize_enabled: bool = True
     # 延迟调优：VAD 断句静音阈值（毫秒）/ 翻译上文参考条数 / 字幕专用快速模型
     vad_silence_ms: int = 480
     # 上文参考条数：每句都要把参考原文+译文塞进 prompt，是逐句翻译的 token 大头之一；
@@ -103,12 +96,8 @@ class Settings:
     # 录制落盘音频（SAVE_AUDIO）：整场 16kHz 单声道 wav 写进 <output_dir>/.recording/，
     # 约 115MB/小时。会后离线标注说话人要用它；关掉则只能拿实时标注（更慢、更迟）。
     save_audio: bool = True
-    # 会后离线说话人标注（OFFLINE_DIARIZE）：录制结束、初版产物导出后，再对整场音频
-    # 跑一遍 pyannote 并把「谁说的」补进逐字稿/纪要（耗时约 0.5~1.5 倍会议时长）。
-    offline_diarize: bool = True
-    # 会后**快速**认人（FAST_DIARIZE，默认开）：导出产物之前先用发言回合的声纹向量
-    # 聚类 + 认熟人（1~3 分钟），这样逐字稿和纪要一次成型就带人名，不必等全量 pyannote
-    # 跑完再重导（重导还要再调一次 LLM）。关掉则退回「先导出无名字 → 后台全量标注」。
+    # 会后**快速**认人（FAST_DIARIZE，默认开）：导出产物之前先用发言回合的 ONNX 声纹
+    # 向量聚类 + 认熟人（十几秒），这样逐字稿和纪要一次成型就带人名。
     fast_diarize: bool = True
     # 改名/复核后是否重新调 LLM 生成纪要（REEXPORT_MINUTES_LLM，默认 false）：
     # 默认只本地重写逐字稿 + 把纪要里的人名就地换掉 —— 零 token、秒出。
@@ -136,20 +125,6 @@ class Settings:
     sense_voice_language: str = "auto"
 
 
-def _clean_hf_token(raw: str) -> str:
-    """清洗 HF token：占位符（含中文/非 ASCII）一律视为未配置。
-
-    原因：faster-whisper 会把 os.getenv("HF_TOKEN") 直接塞进 HTTP
-    Authorization 头，非 ASCII 值会导致 UnicodeEncodeError 崩溃。
-    """
-    token = raw.strip()
-    if not token:
-        return ""
-    try:
-        token.encode("ascii")
-    except UnicodeEncodeError:
-        return ""
-    return token
 
 
 def _float_env(name: str) -> float | None:
@@ -302,9 +277,6 @@ def load_settings(env_path: Path | None = None) -> Settings:
         opencode_api_key=key,
         translate_model=os.getenv("TRANSLATE_MODEL") or "deepseek-v4.1-flash",
         minutes_model=os.getenv("MINUTES_MODEL") or "deepseek-v4-pro",
-        whisper_model=os.getenv("WHISPER_MODEL") or "small",
-        hf_token=_clean_hf_token(
-            _keyring_get("hf_token") or (os.getenv("HF_TOKEN") or "")),
         output_dir=Path(output_dir),
         root=PROJECT_ROOT,
         groq_api_key=_keyring_get("groq_api_key")
@@ -321,7 +293,6 @@ def load_settings(env_path: Path | None = None) -> Settings:
         audio_source=(os.getenv("AUDIO_SOURCE") or "both").strip().lower(),
         asr_batch_seconds=_float_env("ASR_BATCH_SECONDS"),
         asr_batch_max_wait=_float_env("ASR_BATCH_MAX_WAIT"),
-        diarize_enabled=(os.getenv("DIARIZE_ENABLED") or "true").strip().lower() not in ("false", "0", "no", "off"),
         vad_silence_ms=int(os.getenv("VAD_SILENCE_MS") or 480),
         translate_context_segments=int(os.getenv("TRANSLATE_CONTEXT_SEGMENTS") or 1),
         translate_model_fast=(os.getenv("TRANSLATE_MODEL_FAST") or "").strip(),
@@ -336,7 +307,6 @@ def load_settings(env_path: Path | None = None) -> Settings:
         close_to_tray=_bool_env("CLOSE_TO_TRAY", True),
         background_after_stop=_bool_env("BACKGROUND_AFTER_STOP", True),
         save_audio=_bool_env("SAVE_AUDIO", True),
-        offline_diarize=_bool_env("OFFLINE_DIARIZE", True),
         fast_diarize=_bool_env("FAST_DIARIZE", True),
         reexport_minutes_llm=_bool_env("REEXPORT_MINUTES_LLM", False),
         voiceprint_enabled=_bool_env("VOICEPRINT_ENABLED", True),

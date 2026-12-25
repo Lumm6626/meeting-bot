@@ -21,12 +21,14 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QFrame, QHBoxLayou
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .audio_clip import ClipPlayer, find_tracks
+from .voiceprints import speaker_model_ready
 from .capture import AudioCapture, CaptureError
 from .config import (PROJECT_ROOT, ConfigError, Settings, load_settings,
                      secrets_source)
 from .export import export_all, meeting_dir, patch_minutes_names, write_transcript
 from .logging_setup import setup_logging
 from .subtitle import SubtitleWindow
+from .minutes_dialog import MinutesViewerDialog, list_minutes
 from .speaker_dialog import SpeakerLabelDialog
 from .segment_label_dialog import SegmentLabelDialog
 from .transcript import (Journal, TranscriptStore, journal_finished, journal_meta,
@@ -39,70 +41,37 @@ from .voiceprints import VoiceprintLibrary, compute_speaker_embeddings
 logger = logging.getLogger(__name__)
 
 
-# 重型依赖延迟导入：顶层 import 会连带加载 pyannote/torch/faster-whisper，
+# 重型依赖延迟导入：顶层 import 会连带加载 faster-whisper/silero，
 # 实测让「双击快捷方式」到窗口出现的耗时从 ~1 秒涨到 13 秒以上（用户会以为没启动）。
 # 这里留模块级占位名，首次真正需要时由 _ensure_heavy() 填充；测试 monkeypatch
 # 这些名字（非 None）时不会被覆盖。
 Recorder = None            # type: ignore[assignment]
-Diarizer = None            # type: ignore[assignment]
 assign_speakers = None     # type: ignore[assignment]
 _heavy_lock = threading.Lock()
 
 
-def _ensure_heavy(preload_diarize: bool = True) -> None:
-    """填充重型依赖（Recorder → faster-whisper/silero；Diarizer → pyannote/torch）。
+def _ensure_heavy() -> None:
+    """填充重型依赖（Recorder → faster-whisper/silero 等）。
 
-    实测 ``import recorder`` 要 6 秒左右（torch/faster-whisper/silero），所以窗口
-    出现后会先调一次预热（见 MainWindow._preload_engine），点开始时不再等这 6 秒。
+    窗口出现后会先调一次预热（见 MainWindow._preload_engine），点开始时不再等这几秒。
     """
-    global Recorder, Diarizer, assign_speakers
+    global Recorder, assign_speakers
     with _heavy_lock:
         if Recorder is None:
             from .recorder import Recorder as _Recorder
             Recorder = _Recorder
-        if preload_diarize:
-            if Diarizer is None:
-                from .diarization import Diarizer as _Diarizer
-                Diarizer = _Diarizer
-            if assign_speakers is None:
-                from .speaker_assign import assign_speakers as _assign_speakers
-                assign_speakers = _assign_speakers
-
-
-def _resolve_diarize_tools():
-    """取 (Diarizer 类, assign_speakers 函数)，必要时惰性加载 .diarization。
-
-    只加载 diarization 模块（torch/pyannote），不连带 recorder/faster-whisper ——
-    会后标注发生在录制结束之后，不该顺带把识别模型再拖进来。
-
-    ⚠️ 主进程**不要**再用它拿 assign_speakers（那会把 pyannote 拖进 Qt 进程，
-    实测段错误）；子进程标注走 :func:`_resolve_assign`。
-    """
-    global Diarizer, assign_speakers
-    if Diarizer is None or assign_speakers is None:
-        from .diarization import Diarizer as _Diarizer
-        from .speaker_assign import assign_speakers as _assign_speakers
-        if Diarizer is None:
-            Diarizer = _Diarizer
         if assign_speakers is None:
+            from .speaker_assign import assign_speakers as _assign_speakers
             assign_speakers = _assign_speakers
-    return Diarizer, assign_speakers
 
 
 def _resolve_assign():
-    """只取 assign_speakers（纯 numpy 逻辑，不 import torch/pyannote）。
-
-    标注已跑在子进程，主进程只需要「把 spans 套到句子上」这一步。之前图省事
-    复用了 :func:`_resolve_diarize_tools`，结果每次标注都会在主进程 import
-    pyannote —— Qt 进程内加载它会段错误，且会与预热线程抢 import 锁（实测测试
-    卡死 / 偶发崩溃）。
-    """
+    """取 assign_speakers（纯算法，不拖任何模型）。"""
     global assign_speakers
     if assign_speakers is None:
         from .speaker_assign import assign_speakers as _assign_speakers
         assign_speakers = _assign_speakers
     return assign_speakers
-
 
 
 def probe_groq(api_key: str, timeout: float = 6.0) -> tuple[str, str, bool]:
@@ -510,12 +479,13 @@ def _secrets_source_is_env() -> bool:
 
 
 def asr_pill_text(settings: Settings) -> str:
-    """识别徽章：groq → 云端；其余（local）→ 本地 + whisper 模型名。"""
-    provider = (getattr(settings, "asr_provider", "local") or "local").strip().lower()
+    """识别徽章：云端（groq / deepgram）vs 本地（SenseVoice）。"""
+    provider = (getattr(settings, "asr_provider", "sensevoice") or "sensevoice").strip().lower()
     if provider == "groq":
         return "识别 · Groq 云端"
-    model = (getattr(settings, "whisper_model", "") or "small").strip()
-    return f"识别 · 本地 {model}"
+    if provider == "deepgram":
+        return "识别 · Deepgram 云端"
+    return "识别 · 本地 SenseVoice"
 
 
 def audio_pill_text(settings: Settings) -> str:
@@ -707,9 +677,18 @@ class MainWindow(QMainWindow):
             "复核发言人：先选一场会议（当前场次或任意历史会议）→ 每位参会者一张卡，"
             "点「▶ 听一段」放那场的录音确认是谁；填一次名字整场一起改，这个声音也学进声纹库")
         self.label_btn.setEnabled(False)
+        # 「会议纪要」入口：列出所有已生成的纪要（纪要.docx），点一条直接看内容
+        self.minutes_btn = QPushButton("会议纪要")
+        self.minutes_btn.setProperty("role", "secondary")
+        self.minutes_btn.setFixedHeight(44)
+        self.minutes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.minutes_btn.setToolTip(
+            "会议纪要：列出所有已生成的会议纪要（按会议时间倒序），"
+            "点一条就在窗口里看内容；也可以调 Word/WPS 看原排版")
         row.addWidget(self.start_btn, 1)
         row.addWidget(self.stop_btn, 1)
         row.addWidget(self.label_btn, 0)
+        row.addWidget(self.minutes_btn, 0)
         lay.addLayout(row)
 
         # ---- 状态卡片：状态文本（加粗白）+ 录制计时 ----
@@ -789,6 +768,7 @@ class MainWindow(QMainWindow):
         self.start_btn.clicked.connect(self._start)
         self.stop_btn.clicked.connect(self._stop)
         self.label_btn.clicked.connect(self._label_speakers)
+        self.minutes_btn.clicked.connect(self._open_minutes)
         self.speaker_table.itemChanged.connect(self._rename_speaker)
 
         self._timer = QTimer(self)
@@ -1249,26 +1229,17 @@ class MainWindow(QMainWindow):
 
         def _boot():
             try:
-                _ensure_heavy(run_settings.diarize_enabled)
+                _ensure_heavy()
                 translator = Translator(run_settings)
             except Exception as e:
                 self.bridge.finished.emit(False, f"启动失败：{e}")
                 return
-            diarizer = None
-            if run_settings.diarize_enabled:
-                try:
-                    diarizer = Diarizer(run_settings)
-                except Exception as e:
-                    # 预期内（未配 HF_TOKEN）与非预期（模型下载/网络异常）一律降级继续：
-                    # Qt 槽内异常外冒会直接终止进程（qFatal），不能让它冒出去。
-                    self._warn_diarizer_unavailable(e)
             try:
                 session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
                 store = self._new_journal_store(title, session_id)
                 self.recorder = Recorder(
                     run_settings, session_id=session_id, capture=capture,
                     translator=translator,
-                    diarizer=diarizer,
                     audio_source=getattr(run_settings, "audio_source", "both"),
                     store=store)
                 self.recorder.on_segment(self.bridge.segment.emit)
@@ -1303,7 +1274,7 @@ class MainWindow(QMainWindow):
     def _preload_engine(self) -> None:
         """后台预热重型依赖：把「点开始记录」的等待从 ~6 秒压到 ~1 秒。"""
         try:
-            _ensure_heavy(self.settings.diarize_enabled)
+            _ensure_heavy()
             # 预热 silero VAD（加载 ONNX，约 0.2 秒）：只放在预热阶段，
             # 不进点击路径，否则测试里（依赖被打桩时）会白等模型加载
             from .vad import UtteranceBuffer
@@ -1315,8 +1286,6 @@ class MainWindow(QMainWindow):
         """用户手动改过会议名：之后不再用时间自动覆盖。"""
         self._title_edited = True
 
-    def _warn_diarizer_unavailable(self, e: Exception) -> None:
-        QMessageBox.warning(self, "说话人功能不可用", f"{e}\n\n将继续记录，但无法区分说话人。")
 
     def _sync_subtitle_names(self) -> None:
         """把「名字解析器」接到字幕浮窗上（幂等）：块头行实时走 store.display_name。
@@ -1467,7 +1436,10 @@ class MainWindow(QMainWindow):
                 pass
                 return        # 初版产物都没出：不再做会后标注（改不了产物）
             # 初版产物已落盘 → 再起后台线程补说话人（失败只告警，产物保持原样）
-            self._maybe_offline_diarize(recorder, title, started_at)
+            if getattr(self, "_fast_identify_result", None):
+                # 快速分人已经分好说话人（且认出了熟人）：一次成型，不再有会后标注
+                self.bridge.status.emit(FAST_DIARIZE_DONE.format(
+                    **self._fast_identify_result))
 
         threading.Thread(target=finish, daemon=True).start()
 
@@ -1475,44 +1447,7 @@ class MainWindow(QMainWindow):
     # 会后离线说话人标注：初版产物出完 → 整场音频跑 pyannote → 覆盖导出
     # ------------------------------------------------------------------
 
-    def _offline_diarize_allowed(self) -> bool:
-        """是否该跑会后标注：需要 HF token，且实时/离线开关至少一个开着。
 
-        开会上实时标注通常是关掉的（.env 里 DIARIZE_ENABLED=false，太慢），所以
-        真正的开关是 OFFLINE_DIARIZE（默认 true）；没有 token 就没有模型，直接跳过。
-        """
-        settings = self.settings
-        if not (getattr(settings, "hf_token", "") or "").strip():
-            return False
-        return bool(getattr(settings, "diarize_enabled", False)
-                    or getattr(settings, "offline_diarize", True))
-
-    def _maybe_offline_diarize(self, recorder, title: str, started_at: datetime) -> None:
-        """初版产物已导出 → 起 daemon 线程补标注（不阻塞 GUI、不阻塞用户）。
-
-        只在 finish() 线程里调用：此时 recorder 已 stop、录音文件已封口。
-        """
-        if getattr(self, "_fast_identify_result", None):
-            # 快速认人已经分好说话人（且认出了熟人）：不必再花 1 倍会议时长跑全量
-            # pyannote。要精修可把 FAST_DIARIZE 关掉，或在界面上手动重跑「标注说话人」。
-            self.bridge.status.emit(FAST_DIARIZE_DONE.format(**self._fast_identify_result))
-            return
-        if not self._offline_diarize_allowed():
-            return
-        audio = getattr(recorder, "audio_path", None)
-        try:
-            has_audio = audio is not None and Path(audio).is_file()
-        except OSError:
-            has_audio = False
-        if not has_audio:
-            self.bridge.status.emit(OFFLINE_NO_AUDIO)
-            return
-        # 先报状态再起线程：标注要跑几十分钟，用户得知道产物还会再更新一次
-        self.bridge.status.emit(OFFLINE_DIARIZE_STATUS)
-        # daemon：程序退出时直接放弃标注（产物是增强项，不值得拦住退出）
-        threading.Thread(target=self._offline_diarize_worker,
-                         args=(recorder, Path(audio), title, started_at),
-                         daemon=True).start()
 
     # ------------------------------------------------------------------
     # 说话人标注（独立动作）：可随时重跑、可指定人数、重启后能补上一场
@@ -1536,6 +1471,16 @@ class MainWindow(QMainWindow):
             except OSError:
                 continue
         return None
+
+    def _open_minutes(self) -> None:
+        """面板「会议纪要」：选一场会议看纪要（一场都没有就只提示一句，不弹空窗）。"""
+        picks = list_minutes(self.settings.output_dir)
+        if not picks:
+            self.status.setText(
+                "还没有会议纪要：先录一场会议，结束后会自动生成 纪要.docx")
+            return
+        dlg = MinutesViewerDialog(picks, parent=self)
+        dlg.exec()
 
     def _label_speakers(self) -> None:
         """主入口：**复核 / 标注发言人**（选会议 → 分人 → 一位一张卡 → 听声音填名字）。
@@ -1598,41 +1543,21 @@ class MainWindow(QMainWindow):
         threading.Thread(target=worker, name="fast-label", daemon=True).start()
 
     def _on_fast_label_failed(self, msg: str) -> None:
-        """GUI 线程：快速分人失败 → 问要不要改跑全量精修（很慢），或逐句标注。"""
+        """GUI 线程：快速分人失败 → 恢复按钮 + 告警，并退回「逐句手工标注」（马上能用）。
+
+        以前这里还能退回全量 pyannote 精修；2026-12-25 起那套（torch/pyannote 2.2GB 依赖）
+        已移除，分人只靠 ONNX 声纹模型（失败多半是模型没下：跑 scripts/fetch_models.py）。
+        """
         try:
             self.label_btn.setText("复核发言人")
             self.label_btn.setEnabled(True)
         except AttributeError:
             pass
-        self.status.setText(msg)
+        self.status.setText(f"{msg}（可在命令行跑 scripts/fetch_models.py 补下模型）")
+        logger.warning("快速分人失败：%s", msg)
         store = getattr(self, "_pending_label_store", None)
-        if store is None:
-            return
-        audio = self._audio_for_store(store)
-        if audio is None:
+        if store is not None:
             self._label_segments_by_hand(store)
-            return
-        self._ask_full_label(store, audio, reason=msg)
-
-    def _ask_full_label(self, store, audio: Path, reason: str = "") -> None:
-        """兜底：问要不要跑全量 pyannote 精修（0.5~1.5 倍会议时长），否则逐句标注。"""
-        head = f"{reason}\n\n" if reason else ""
-        answer = QMessageBox.question(
-            self, "按声纹标注发言人",
-            head + "要改用**全量精修**（pyannote 聚类）吗？\n\n"
-            "精修很慢：约会议时长的 0.5~1.5 倍（16 分钟的会要 8~24 分钟），"
-            "后台运行，完成后会自动弹出命名面板。\n"
-            "选「否」＝ 对照逐字稿逐句手工指定发言人（马上开始）。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if answer == QMessageBox.StandardButton.Yes:
-            session = getattr(self, "_last_session", None) or {}
-            title = session.get("title") or "未命名会议"
-            started_at = session.get("started_at") or datetime.now()
-            self._run_label_job(audio, store, title, started_at, None,
-                                session.get("translator"))
-            return
-        self._label_segments_by_hand(store)
 
     def _has_speaker_labels(self, store) -> bool:
         """本场是否已由声纹分出说话人（有 SPEAKER_xx 标签即算）。"""
@@ -1808,66 +1733,8 @@ class MainWindow(QMainWindow):
         """托盘菜单「复核发言人（听声音）」：和主界面按钮同一条路（可挑历史场次）。"""
         self._label_speakers()
 
-    def _label_speakers_auto(self) -> None:
-        """老的自动聚类流程（选会议 → 人数 → 子进程标注 → 面板）。"""
-        session = getattr(self, "_last_session", None)
-        audio_guess = getattr(session.get("recorder"), "audio_path", None) if session else None
-        if audio_guess and Path(audio_guess).is_file():
-            recorder = session["recorder"]
-            audio_path, store = Path(audio_guess), session["store"]
-            title = session.get("title") or getattr(recorder, "title", "") or "未命名会议"
-            started_at = getattr(recorder, "started_at", None) or datetime.now()
-            num = self._ask_speaker_count()
-            if num is None:
-                return
-            self._run_label_job(audio_path, store, title, started_at, num,
-                                (session or {}).get("translator"))
-            return
-        past = [p for p in self._list_past_recordings() if p.get("wav") is not None]
-        if not past:
-            self.status.setText("没有可标注的录音（需要先录一场会议）")
-            return
-        labels = [f"{i + 1}. {p['title']} · {p['when']} · {p['segments']} 句"
-                  + (" · 已标声纹" if p["labels"] else " · 未标注")
-                  for i, p in enumerate(past)]
-        chosen, ok = QInputDialog.getItem(self, "选择会议",
-                                          "选择要自动分组的会议：", labels, 0, False)
-        if not ok or not chosen:
-            return
-        try:
-            idx = labels.index(str(chosen))
-        except ValueError:
-            return
-        pick = past[idx]
-        try:
-            title, started_at, store = load_journal(pick["jsonl"], attach_journal=True)
-        except Exception as e:
-            self.status.setText(f"读取会议记录失败：{e}")
-            return
-        self._last_session = {"store": store, "title": title,
-                              "started_at": started_at or datetime.now(),
-                              "recorder": None, "translator": None}
-        num = self._ask_speaker_count()
-        if num is None:
-            return
-        self._run_label_job(pick["wav"], store, title,
-                            started_at or datetime.now(), num, None)
 
-    def _ask_speaker_count(self) -> int | None:
-        """提问人数（0=自动）；取消返回 None。"""
-        num, ok = QInputDialog.getInt(
-            self, "说话人数量", "本场有几个人说话？（0 = 自动检测）", 0, 0, 12)
-        return int(num) if ok else None
 
-    def _run_label_job(self, audio_path, store, title, started_at, num,
-                       translator) -> None:
-        self.label_btn.setEnabled(False)
-        self.label_btn.setText("标注中…")
-        self.status.setText("正在标注说话人（约 0.5~1.5 倍会议时长，可关闭窗口后台继续）…")
-        threading.Thread(target=self._label_worker,
-                         args=(audio_path, store, title, started_at,
-                               num or None, translator),
-                         daemon=True).start()
 
     def _list_past_recordings(self) -> list[dict]:
         """历史会议清单（日志里有逐字稿内容的场次，按时间倒序）。
@@ -1955,94 +1822,8 @@ class MainWindow(QMainWindow):
             pass
         return best if best is not None and best_gap <= 300 else None
 
-    def _run_diarizer_subprocess(self, audio_path: Path, num_speakers: int | None,
-                                 timeout: float,
-                                 extra_args: list[str] | None = None) -> dict:
-        """在独立进程里跑标注（Qt 进程内加载 pyannote 会段错误，实测崩溃）。
 
-        ``extra_args``：透传给子进程的参数（快速模式的 ``--fast`` / ``--spans`` /
-        ``--first-index`` 从这里进）。
 
-        返回 {"spans": [...], "embeddings": {...}}；失败抛 RuntimeError（带原因）。
-        """
-        import json
-        import os
-        import subprocess
-        import sys
-        import tempfile
-
-        out = Path(tempfile.mkstemp(suffix=".json", prefix="diarize_")[1])
-        cmd = [sys.executable, "-m", "meeting_bot.diarize_worker",
-               "--wav", str(audio_path), "--out", str(out)]
-        if num_speakers:
-            cmd += ["--num-speakers", str(int(num_speakers))]
-        cmd += list(extra_args or [])
-        env = dict(os.environ)
-        env.setdefault("PYTHONIOENCODING", "utf-8")
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env)
-            if not out.is_file():
-                raise RuntimeError(
-                    (proc.stderr or b"").decode("utf-8", "replace")[-300:] or "子进程无输出")
-            data = json.loads(out.read_text(encoding="utf-8"))
-            if not data.get("ok"):
-                raise RuntimeError(data.get("error") or "标注子进程失败")
-            return data
-        finally:
-            try:
-                out.unlink()
-            except OSError:
-                pass
-
-    def _label_worker(self, audio_path: Path, store, title: str,
-                      started_at: datetime, num_speakers: int | None,
-                      translator=None) -> None:
-        """后台：wav → 子进程标注 → 回填 store（写回日志）→ 声纹认人 → 覆盖产物。"""
-        suggestions = None
-        try:
-            data = self._run_diarizer_subprocess(audio_path, num_speakers,
-                                                 timeout=self._diarize_timeout(audio_path))
-            spans = [(float(a), float(b), str(lbl)) for a, b, lbl in data.get("spans") or []]
-            assign = _resolve_assign()
-            changed: list[int] = []
-            for seg in store.segments():
-                before = seg.speaker
-                assign([seg], spans)
-                if seg.speaker != before:
-                    changed.append(seg.seq)
-            # 回写日志：崩溃恢复/再次导出时标注不丢
-            if getattr(store, "journal", None) is not None:
-                for seg in store.segments():
-                    if seg.seq in changed:
-                        store.update(seg.seq, speaker=seg.speaker)
-            for seg in store.segments():
-                if seg.speaker:
-                    store.register_label(seg.speaker)
-            embeddings = {
-                str(k): _to_floats(v) for k, v in (data.get("embeddings") or {}).items()}
-            # 向量落进会议日志：以后打开这场会议仍能「按声纹认人 / 学习」
-            for label, vector in embeddings.items():
-                store.record_voice_vector(label, vector)
-            suggestions = self._collect_voiceprints_from(store, embeddings)
-            export_all(store, self.settings, title, started_at,
-                       translator=translator or self._journal_translator(store))
-        except Exception as e:
-            self.bridge.diarized.emit(False, f"[警告] 说话人标注失败（产物保持原样）：{e}")
-            return
-        if suggestions is not None:
-            self.bridge.speaker_suggestions.emit(suggestions)
-        self.bridge.diarized.emit(True, OFFLINE_DIARIZED_DONE)
-
-    @staticmethod
-    def _diarize_timeout(audio_path: Path) -> float:
-        """子进程超时：标注约 1.5 倍音频时长，给 3 倍上限（最少 10 分钟）。"""
-        try:
-            import soundfile as sf
-            info = sf.info(str(audio_path))
-            dur = float(info.frames) / max(1, int(info.samplerate))
-            return max(600.0, dur * 3.0)
-        except Exception:
-            return 3600.0
 
     def _journal_translator(self, store):
         session = getattr(self, "_last_session", None)
@@ -2057,7 +1838,7 @@ class MainWindow(QMainWindow):
             from .diarize_client import FastDiarizer
             # token 必须显式传：密钥可能只在 Windows 凭据管理器里（环境变量里没有），
             # 子进程拿不到 token 就加载不了声纹模型 → 每次快速分人都失败回落。
-            client = FastDiarizer(token=str(getattr(self.settings, "hf_token", "") or ""))
+            client = FastDiarizer()
             self._fast_diarizer = client
         return client
 
@@ -2091,7 +1872,7 @@ class MainWindow(QMainWindow):
         失败返回 None（调用方退回全量标注 / 手工标注），绝不把人卡在这里。
         """
         settings = self.settings
-        if not (getattr(settings, "hf_token", "") or "").strip():
+        if not speaker_model_ready():
             return None
         try:
             has_audio = audio is not None and Path(audio).is_file()
@@ -2207,11 +1988,6 @@ class MainWindow(QMainWindow):
                 best = max(best, int(m.group(1)))
         return best + 1
 
-    def _offline_diarize_worker(self, recorder, audio_path: Path,
-                                title: str, started_at: datetime) -> None:
-        """会后自动标注：复用 _label_worker（子进程），失败只告警不改变产物。"""
-        self._label_worker(audio_path, recorder.store, title, started_at, None,
-                           getattr(recorder, "translator", None))
 
     def _on_diarized(self, ok: bool, msg: str) -> None:
         """标注结果回到 GUI 线程：只更新状态栏（不弹窗打断用户）。
@@ -2253,78 +2029,8 @@ class MainWindow(QMainWindow):
         self._suggestion_names: dict[str, str] = {}
         self._suggestion_scores: dict[str, float] = {}
 
-    def _embed_with_deadline(self, audio, sample_rate, spans):
-        """带硬超时地算声纹向量：模型下载卡住 / 网络不通时也要按时把产物交出去。
 
-        daemon 线程是为了「超时就真的放弃」：线程池在解释器退出时会 join，
-        卡住的下载会拖住整个程序退不出去；daemon 线程随进程一起消失。
-        """
-        box: dict[str, object] = {}
-        token = getattr(self.settings, "hf_token", "")
 
-        def work() -> None:
-            try:
-                box["value"] = compute_speaker_embeddings(
-                    audio, sample_rate, spans, token=token)
-            except Exception:        # 声纹是增强项：算不出来就当没有
-                box["value"] = {}
-
-        worker = threading.Thread(target=work, daemon=True)
-        worker.start()
-        worker.join(VOICEPRINT_TIMEOUT)
-        value = box.get("value")
-        return value if isinstance(value, dict) else {}
-
-    def _collect_voiceprints_from(self, store, embeddings):
-        """用子进程算好的声纹向量比对本地库（纯 numpy，进程内跑安全）。"""
-        if not self._voiceprint_on():
-            return None
-        if not embeddings:
-            return None
-        threshold = float(getattr(self.settings, "voiceprint_threshold", 0.75) or 0.75)
-        known = {sp.label for sp in store.speakers()}
-        suggestions: dict[str, tuple[str, float]] = {}
-        for label, vector in embeddings.items():
-            label = str(label)
-            if known and label not in known:
-                continue
-            self._pending_vectors[label] = vector
-            try:
-                hits = self._voiceprints.match(vector, threshold=threshold)
-            except Exception:
-                hits = []
-            if hits:
-                suggestions[label] = (str(hits[0][0]), float(hits[0][1]))
-        return suggestions
-
-    def _collect_voiceprints(self, store, audio, sample_rate, spans):
-        """（标注线程）算本场声纹向量 → 比对本地库 → 返回 ``{label: (姓名, 分数)}``。
-
-        完全跳过（开关关掉 / 模型不可用 / 没有人声段）返回 ``None``，没有熟人时返回
-        ``{}``（空字典也要发回主线程：库里已有名字的标签还能靠这次学会样本）。
-        跑在非 GUI 线程：只碰 numpy 与库实例，绝不碰 Qt 控件。
-        """
-        if not self._voiceprint_on():
-            return None
-        embeddings = self._embed_with_deadline(audio, sample_rate, spans)
-        if not embeddings:
-            return None
-        threshold = float(getattr(self.settings, "voiceprint_threshold", 0.75) or 0.75)
-        known = {sp.label for sp in store.speakers()}
-        suggestions: dict[str, tuple[str, float]] = {}
-        for label, vector in embeddings.items():
-            label = str(label)
-            if known and label not in known:      # 库里算出来的标签必须在本场存在
-                continue
-            # 向量先暂存：等用户确认 / 之后手动改名时入库（本场结束也不丢）
-            self._pending_vectors[label] = vector
-            try:
-                hits = self._voiceprints.match(vector, threshold=threshold)
-            except Exception:
-                hits = []
-            if hits:
-                suggestions[label] = (str(hits[0][0]), float(hits[0][1]))
-        return suggestions
 
     def _on_speaker_suggestions(self, suggestions) -> None:
         """（GUI 线程）会后声纹建议：已有名字的向量先入库，建议名留给标记面板预填。"""
@@ -2771,9 +2477,9 @@ def main():
         QMessageBox.critical(None, "配置错误", f"{e}\n\n请复制 .env.example 为 .env 并填写配置。")
         sys.exit(1)
     logging.getLogger(__name__).info(
-        "配置：ASR_PROVIDER=%s WHISPER_MODEL=%s GROQ_ASR_MODEL=%s 输出目录=%s",
-        settings.asr_provider, settings.whisper_model,
-        getattr(settings, "groq_asr_model", ""), settings.output_dir)
+        "配置：ASR_PROVIDER=%s GROQ_ASR_MODEL=%s 输出目录=%s",
+        settings.asr_provider, getattr(settings, "groq_asr_model", ""),
+        settings.output_dir)
     win = MainWindow(settings)
     win.show()
     rc = app.exec()

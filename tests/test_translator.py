@@ -15,8 +15,6 @@ def _settings():
         opencode_api_key="sk-test",
         translate_model="deepseek-v4-flash",
         minutes_model="deepseek-v4-pro",
-        whisper_model="medium",
-        hf_token="",
         output_dir=None,
         root=None,
     )

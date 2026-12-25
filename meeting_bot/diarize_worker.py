@@ -100,29 +100,6 @@ def _read_wav(path: str):
     return np.asarray(audio, dtype=np.float32), int(sample_rate)
 
 
-def _run_full(args, result: dict) -> dict:
-    from meeting_bot.config import load_settings
-    from meeting_bot.diarization import Diarizer
-    from meeting_bot.voiceprints import compute_speaker_embeddings
-
-    import numpy as np
-
-    settings = load_settings()
-    audio, sample_rate = _read_wav(args.wav)
-    diarizer = Diarizer(settings)
-    spans = diarizer.label(audio, sample_rate,
-                           num_speakers=(args.num_speakers or None))
-    result["spans"] = [[float(s), float(e), str(lbl)] for s, e, lbl in spans]
-    try:
-        embs = compute_speaker_embeddings(
-            audio, sample_rate, spans, token=settings.hf_token)
-        result["embeddings"] = {
-            str(k): [float(x) for x in np.asarray(v).ravel()]
-            for k, v in (embs or {}).items()}
-    except Exception as e:       # 声纹是增强项：算不出来不影响标注结果
-        result["embedding_error"] = f"{type(e).__name__}: {e}"
-    result["ok"] = True
-    return result
 
 
 def _embed_windows(audio, sample_rate: int, windows, embed_batch,
@@ -317,7 +294,6 @@ def _run_fast(args, result: dict) -> dict:
     try:
         from meeting_bot.config import load_settings
         settings = load_settings()
-        token = str(getattr(settings, "hf_token", "") or "")
         if getattr(settings, "voiceprint_enabled", True):
             library = VoiceprintLibrary()
     except Exception:
@@ -325,8 +301,7 @@ def _run_fast(args, result: dict) -> dict:
     result.update(_fast_result(audio, sample_rate, turns,
                               num_speakers=args.num_speakers,
                               first_index=args.first_index,
-                              threshold=args.threshold, library=library,
-                              token=token))
+                              threshold=args.threshold, library=library))
     return result
 
 

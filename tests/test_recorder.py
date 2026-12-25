@@ -16,7 +16,7 @@ from meeting_bot.translator import TranslationError
 
 def _settings():
     from meeting_bot.config import Settings
-    return Settings("https://x", "sk-test", "m1", "m2", "medium", "", None, None)
+    return Settings("https://x", "sk-test", "m1", "m2", None, None)
 
 
 # ---------------------------------------------------------------------------
@@ -232,12 +232,11 @@ class FakeVADPerChunk:
 
 def test_full_pipeline(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_INTERVAL", 0.1)
     # 批处理改造后默认阈值 30s：测试里把它压到「有语句就出批」，
     # 让语句在录制中途入库（diarize 才有一轮机会标注它）
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     r = Recorder(_settings(), capture=FakeCapture(), asr=FakeASR(),
-                 translator=FakeTranslator(), diarizer=FakeDiarizer())
+                 translator=FakeTranslator())
     events = []
     updates = []
     r.on_segment(events.append)
@@ -253,7 +252,6 @@ def test_full_pipeline(monkeypatch):
     assert seg.text == "hello world"
     assert seg.lang == "en"
     assert seg.translation == "你好世界"
-    assert seg.speaker == "SPEAKER_00"
     assert len(events) >= 1
     # 两阶段显示：原文事件每 seq 一次（去重），译文经 on_update 送达并带译文
     assert [s.seq for s in events] == [seg.seq]
@@ -271,10 +269,9 @@ def test_capture_end_flushes_tail_and_translates_all(monkeypatch):
     queue.Empty 时主循环继续读取的契约。
     """
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVADFlushOnly)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_INTERVAL", 0.1)
     asr = FakeASRBatchChunks()
     r = Recorder(_settings(), capture=FakeCaptureWithSentinel(), asr=asr,
-                 translator=FakeTranslator(), diarizer=None)
+                 translator=FakeTranslator())
     r.on_status(lambda m: None)
     r.start("尾部 flush 会议")
     r.stop()
@@ -302,10 +299,13 @@ def test_stop_waits_for_tail_utterance(monkeypatch):
     """
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVADPerChunk)
     monkeypatch.setattr("meeting_bot.recorder.TRANSLATE_POLL_TIMEOUT", 0.1)
+    # 现在所有 provider 都是「有积压就出批」（流式）；这里把攒批路径当成回归目标，
+    # 手动把它调回攒批模式（否则清空队列前就已经出批了）
+    monkeypatch.setattr(Recorder, "_STREAMING_PROVIDERS", ())
     asr = FakeASRSlowBatch(delay=0.3)
     tr = FakeTranslatorThreads()
     r = Recorder(_settings(), capture=FakeCapture(), asr=asr,
-                 translator=tr, diarizer=None)
+                 translator=tr)
     events = []
     r.on_segment(events.append)
     r.on_status(lambda m: None)
@@ -349,10 +349,9 @@ def test_lazy_asr_engine_created_once(monkeypatch):
             n = max(1, len(audio) // 16000)
             return [Segment(i + 0.5, i + 0.9, "lazy ok", lang="en") for i in range(n)]
 
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _RecordingASREngine)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _RecordingASREngine)
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVADPerChunk)
-    r = Recorder(_settings(), capture=FakeCapture(), translator=FakeTranslator(),
-                 diarizer=None)
+    r = Recorder(_settings(), capture=FakeCapture(), translator=FakeTranslator())
     r.on_status(lambda m: None)
     r.start("惰性 ASR 会议")
     r.stop()
@@ -368,7 +367,7 @@ def test_translation_error_segment_is_retried_on_stop(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
     tr = FakeTranslatorFailOnce()
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASR(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     statuses = []
     r.on_status(statuses.append)
     r.start("补译会议")
@@ -386,7 +385,7 @@ def test_zh_segment_skips_translation(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
     tr = FakeTranslator()
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASRZh(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     events = []
     updates = []
     r.on_segment(events.append)
@@ -471,7 +470,7 @@ def test_streaming_updates_throttled(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     tr = FakeTranslatorStreamChunks(chunks="0123456789", delay=0.0)
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASR(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     updates = []          # 回调里立刻快照译文：Segment 是原地改写的同一对象
     r.on_update(lambda s: updates.append(s.translation))
     r.on_status(lambda m: None)
@@ -497,7 +496,7 @@ def test_streaming_updates_every_chunk_when_slow(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     tr = FakeTranslatorStreamChunks(chunks="0123", delay=0.6)
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASR(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     updates = []          # 回调里立刻快照译文（同一 Segment 对象会被原地改写）
     r.on_update(lambda s: updates.append(s.translation))
     r.on_status(lambda m: None)
@@ -523,7 +522,7 @@ def test_stream_failure_reverts_to_original_then_backfill(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     tr = FakeTranslatorStreamBreaks()
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASR(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     updates = []          # 回调里立刻快照译文（同一 Segment 对象会被原地改写）
     statuses = []
     r.on_update(lambda s: updates.append(s.translation))
@@ -587,7 +586,7 @@ def test_streaming_updates_evenly_paced(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     tr = FakeTranslatorStreamPaced()
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASR(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     updates = []          # 回调里立刻快照译文（同一 Segment 对象会被原地改写）
     r.on_update(lambda s: updates.append(s.translation))
     r.on_status(lambda m: None)
@@ -643,7 +642,7 @@ def test_context_passed_to_translate(monkeypatch):
     import dataclasses as _dc
     r = Recorder(_dc.replace(_settings(), translate_context_segments=2),
                  capture=FakeCapture(chunks=1), asr=FakeASRFourLines(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     r.on_status(lambda m: None)
 
     r.start("上下文会议")
@@ -698,7 +697,7 @@ def test_stop_backfill_passes_context(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     tr = FakeTranslatorFailsInWorker()
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASRFourLines(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     statuses = []
     r.on_status(statuses.append)
 
@@ -859,86 +858,8 @@ def test_map_local_labels():
                             [(20.0, 25.0, "LOCAL_NEW")], 0.0) == {}
 
 
-def test_diarize_windowed(monkeypatch):
-    """滑动窗口：只把最近 DIARIZE_WINDOW 秒喂给 pyannote，窗口内语句拿到全局 SPEAKER_xx。
-
-    单块 2 秒音频 + DIARIZE_WINDOW=1.0s（16000 样本）→ 窗口 = 末尾 16000 样本
-    （base=1.0s）：只有落在窗口内的第 2 句能拿到标签。若实现漏加 base 偏移，
-    拿到标签的会是窗口外的第 1 句 —— 该断言同时锁死 base 正确性。
-    """
-    monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVADTwoUtterances)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_INTERVAL", 0.05)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_WINDOW", 1.0)     # 16000 样本
-    # 批处理阈值压到「有语句就出批」：语句必须在录制中途入库，diarize 才有机会标注
-    monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
-
-    seen = []
-    real_assign = assign_speakers
-
-    def _spy(segments, spans, min_overlap=0.3):
-        seen.append([tuple(s) for s in spans])
-        return real_assign(segments, spans, min_overlap)
-
-    monkeypatch.setattr("meeting_bot.recorder.assign_speakers", _spy)
-
-    diarizer = FakeDiarizerWindow(local_label="SPK_A")
-    r = Recorder(_settings(), capture=FakeCaptureOneLongChunk(32000), asr=FakeASRBatchChunks(),
-                 translator=FakeTranslator(), diarizer=diarizer)
-    r.on_status(lambda m: None)
-    r.start("窗口会议")     # capture 只有一块，主循环很快结束
-    assert _wait_until(lambda: any(s.speaker for s in r.store.segments())), "diarize 未产出标签"
-    r.stop()
-
-    # 1) 只喂窗口：pyannote 每次拿到的音频都不超过 DIARIZE_WINDOW（不再全量重算）
-    assert diarizer.window_lens == [16000]
-    # 2) base 偏移 + 标签替换：传给 assign_speakers 的是绝对时间轴上的全局标签
-    assert seen == [[(1.0, 2.0, "SPEAKER_00")]]
-    # 3) 窗口内语句拿到 SPEAKER_00（局部 SPK_A 未映射 → 新分配）；窗口外语句不标注
-    segs = r.store.segments()
-    assert len(segs) == 2
-    assert segs[0].speaker == ""              # [0.1, 0.9] 在窗口外
-    assert segs[1].speaker == "SPEAKER_00"    # [1.1, 1.9] 在窗口 [1.0, 2.0] 内
-    assert re.fullmatch(r"SPEAKER_\d{2}", segs[1].speaker)
-    # 4) stop() 收尾：标注线程已被 join
-    assert not r._diarize_thread.is_alive()
 
 
-def test_diarize_maps_local_labels_across_windows(monkeypatch):
-    """跨窗口标签连续性：第二个窗口的新局部标签经重叠区投票映射回同一全局标签。
-
-    第一轮：前两块音频（窗口=32000 样本，base=0）→ 局部 SPK_A 首次出现 → SPEAKER_00；
-    第二轮：放行第三块后窗口 = 最近 32000 样本（base=1.0，局部 SPK_B），
-    重叠区里的第 2 句 [1.1, 1.9] 把 SPK_B 投票映射回 SPEAKER_00；
-    若映射缺失，SPK_B 会被当成新说话人 → 冒出 SPEAKER_01。
-    """
-    monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVADPerChunk)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_INTERVAL", 0.05)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_WINDOW", 2.0)     # 32000 样本
-    monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)  # 逐句入库（见上）
-
-    diarizer = FakeDiarizerSequence(["SPK_A", "SPK_B"], full_window_samples=32000)
-    capture = FakeCaptureStaged(chunks=3, chunk_samples=16000)
-    r = Recorder(_settings(), capture=capture, asr=FakeASRBatchChunks(),
-                 translator=FakeTranslator(), diarizer=diarizer)
-    r.on_status(lambda m: None)
-
-    thread = threading.Thread(target=r.start, args=("跨窗口会议",), daemon=True)
-    thread.start()
-    try:
-        assert _wait_until(lambda: len(r.store.segments()) == 2
-                           and r.store.segments()[1].speaker == "SPEAKER_00"), "第一轮未标注"
-        capture.release(2)                    # 放行第三块 → 触发第二轮滑窗
-        assert _wait_until(lambda: len(r.store.segments()) == 3
-                           and bool(r.store.segments()[2].speaker)), "第二轮未标注"
-    finally:
-        r.stop()
-        thread.join(timeout=5)
-    assert not thread.is_alive()
-
-    segs = r.store.segments()
-    assert [s.speaker for s in segs] == ["SPEAKER_00"] * 3
-    assert [sp.label for sp in r.store.speakers()] == ["SPEAKER_00"]   # 没多出 SPEAKER_01
-    assert max(diarizer.window_lens) <= 32000                          # 从不喂全量音频
 
 
 # ---------------------------------------------------------------------------
@@ -995,7 +916,7 @@ def test_worker_survives_unexpected_error(monkeypatch):
     # 批处理阈值压到「有语句就出批」：本用例要求在 stop() 之前就观察到语句/事件
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     r = Recorder(_settings(), capture=FakeCapture(), asr=FakeASRBatchChunks(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     events = []
     statuses = []
     r.on_segment(events.append)
@@ -1023,40 +944,6 @@ def test_worker_survives_unexpected_error(monkeypatch):
     assert any("翻译异常" in m for m in statuses)             # 告警文案区别于 TranslationError
 
 
-def test_no_ghost_speaker(monkeypatch):
-    """N1 回归：与所有语句零重叠的 turn 不得注册出「幽灵说话人」。
-
-    语句落在 0~3s，pyannote 却返回 10~12s 的 turn（真实场景：短 turn 与语句重叠
-    <30% 时 assign_speakers 不标注任何语句）。旧实现 _globalize_spans 对未映射局部
-    标签无条件 register_label → store.speakers() 多出一个无人使用的标签（纪要列出
-    幽灵发言人、编号被顶高）。修复后只注册真正落到语句上的标签。
-    """
-    monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVADPerChunk)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_INTERVAL", 0.05)
-    # 批处理改造后必须压小批量阈值：默认 30s/35s 下 diarize tick 会跑在语句入库之前，
-    # 「没有语句被标注 / 无幽灵说话人」就变成恒真断言（测试退化，审查 M3）。
-    monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
-    diarizer = FakeDiarizerNoOverlap()
-    r = Recorder(_settings(), capture=FakeCapture(), asr=FakeASRBatchChunks(),
-                 translator=FakeTranslator(), diarizer=diarizer)
-    # Recorder 建好后再回填取数器：label() 在标注线程里调用时才读 store（审查 N2）
-    diarizer.seg_count = lambda: len(r.store.segments())
-    statuses = []
-    r.on_status(statuses.append)
-    r.start("幽灵说话人会议")
-    assert _wait_until(lambda: diarizer.calls >= 1), "diarize 一轮都没跑，断言无意义"
-    # 关键断言（N2）：这一轮 tick 必须「已经看到语句」。若 diarize 跑在语句入库之前，
-    # 下面的「无语句被标注 / 无幽灵说话人」是恒真断言（测试退化，审查 M3/N2）。
-    assert _wait_until(lambda: max(diarizer.seg_counts or [0]) >= 1), (
-        f"diarize tick 从未看到语句，断言无意义：seg_counts={diarizer.seg_counts}")
-    r.stop()                       # 收尾 join 标注线程，确保这一轮跑完
-    assert max(diarizer.seg_counts) >= 1     # 收尾后再确证一次（防 stop 前竞态）
-
-    segs = r.store.segments()
-    assert len(segs) == 3
-    assert all(s.speaker == "" for s in segs)      # 零重叠 → 无语句被标注
-    assert r.store.speakers() == []                # 未映射标签不注册 → 无幽灵说话人
-    assert any("已识别说话人：0" in m for m in statuses)   # 该轮确实跑完（而非从没跑）
 
 
 # ---------------------------------------------------------------------------
@@ -1120,7 +1007,7 @@ def test_stop_backfill_does_not_duplicate_events(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     tr = FakeTranslatorBlocking(delay=0.3)
     r = Recorder(_settings(), capture=FakeCapture(), asr=FakeASRBatchChunks(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     events = []
     updates = []
 
@@ -1176,7 +1063,7 @@ def test_segment_callback_exception_does_not_kill_worker(monkeypatch):
         raise RuntimeError("模拟事件回调异常")
 
     r = Recorder(_settings(), capture=FakeCapture(), asr=FakeASRBatchChunks(),
-                 translator=FakeTranslator(), diarizer=None)
+                 translator=FakeTranslator())
     events = []
     statuses = []
     r.on_segment(events.append)
@@ -1200,41 +1087,6 @@ def test_segment_callback_exception_does_not_kill_worker(monkeypatch):
     assert len(warnings) == 3, f"每段一条告警，实际 {warnings}"
 
 
-def test_diarize_worker_survives_post_label_error(monkeypatch):
-    """Minor-3 回归：label() 之后的映射 / 分配 / 注册抛异常不得杀死标注线程。
-
-    在 assign_speakers 处注入 RuntimeError：旧实现异常直穿 while 循环 → 标注线程猝死，
-    此后整场会议再无说话人标注；修复后告警并进入下一轮（本用例断言第二轮照样开跑）。
-    """
-    monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVADPerChunk)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_INTERVAL", 0.05)
-
-    def _boom(segments, spans, min_overlap=0.3):
-        raise RuntimeError("模拟标注分配失败")
-
-    monkeypatch.setattr("meeting_bot.recorder.assign_speakers", _boom)
-
-    diarizer = FakeDiarizerAssignBoom()
-    capture = FakeCaptureStaged(chunks=3, chunk_samples=16000)
-    r = Recorder(_settings(), capture=capture, asr=FakeASRBatchChunks(),
-                 translator=FakeTranslator(), diarizer=diarizer)
-    statuses = []
-    r.on_status(statuses.append)
-
-    thread = threading.Thread(target=r.start, args=("标注异常会议",), daemon=True)
-    thread.start()
-    try:
-        assert _wait_until(lambda: diarizer.calls >= 1), "第一轮标注未开跑"
-        capture.release(2)        # 放行第三块 → 触发第二轮
-        assert _wait_until(lambda: diarizer.calls >= 2), "标注线程在异常后已猝死"
-    finally:
-        r.stop()
-        thread.join(timeout=5)
-    assert not thread.is_alive()
-
-    assert len(r.store.segments()) == 3
-    assert all(s.speaker == "" for s in r.store.segments())   # 分配失败 → 无人被标注
-    assert any("说话人标注失败" in m for m in statuses)
 
 
 # ---------------------------------------------------------------------------
@@ -1252,7 +1104,7 @@ def test_start_after_stop_does_not_open_capture(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
     capture = FakeCapture()
     r = Recorder(_settings(), capture=capture, asr=FakeASR(),
-                 translator=FakeTranslator(), diarizer=None)
+                 translator=FakeTranslator())
     statuses = []
     r.on_status(statuses.append)
 
@@ -1265,7 +1117,6 @@ def test_start_after_stop_does_not_open_capture(monkeypatch):
     assert r.started_at is None              # 未进入录制
     assert r.store.segments() == []          # 无语句入库
     assert r._translate_thread is None       # 翻译 worker 未启动
-    assert r._diarize_thread is None
 
 
 # ---------------------------------------------------------------------------
@@ -1320,7 +1171,7 @@ def test_forced_interleave_stop_wins_capture_is_still_closed(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
     capture = FakeCaptureSlowStart()
     r = Recorder(_settings(), capture=capture, asr=FakeASR(),
-                 translator=FakeTranslator(), diarizer=None)
+                 translator=FakeTranslator())
     statuses = []
     r.on_status(statuses.append)
     errors = []
@@ -1469,7 +1320,7 @@ def test_stop_backfill_survives_unexpected_error(monkeypatch, tmp_path):
     monkeypatch.setattr("meeting_bot.recorder.TRANSLATE_POLL_TIMEOUT", 0.1)
     tr = FakeTranslatorChoicesNone()
     r = Recorder(_settings(), capture=FakeCapture(), asr=FakeASRBatchChunks(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     events = []
     statuses = []
     r.on_segment(events.append)
@@ -1489,75 +1340,14 @@ def test_stop_backfill_survives_unexpected_error(monkeypatch, tmp_path):
     # 关键收益：stop() 正常返回 → 调用方 export_all 照常执行 → 两份产物落盘
     from meeting_bot.config import Settings
     from meeting_bot.export import export_all
-    settings = Settings("https://x", "sk-test", "m1", "m2", "small", "",
-                        tmp_path / "会议记录", tmp_path)
+    settings = Settings("https://x", "sk-test", "m1", "m2", tmp_path / "会议记录", tmp_path)
     transcript_path, minutes_path = export_all(r.store, settings, "补译免疫会议",
                                               r.started_at, translator=None)
     assert transcript_path.exists() and minutes_path.exists()
 
 
-def test_diarize_buffer_is_trimmed(monkeypatch):
-    """I2 回归：_diarize_audio 有上限（不再无界增长），裁剪量记入 _diarize_base。
-
-    DIARIZE_BUFFER_SECONDS=0.05（800 样本），每块 400 样本 × 10 块喂入 → 缓冲只留
-    800 样本，_diarize_base 记下裁剪掉的 3200。不变量：缓冲样本 + 裁剪样本 = 总样本，
-    窗口起点换算回绝对时间轴。变异自查点：去掉 _trim_diarize_buffer 调用 → 缓冲仍是
-    4000 样本 → 本用例失败。
-    """
-    monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_BUFFER_SECONDS", 0.05)
-    chunk_samples, chunks = 400, 10
-    r = Recorder(_settings(),
-                 capture=FakeCaptureNSamples(chunks=chunks, samples=chunk_samples),
-                 asr=FakeASR(), translator=None, diarizer=None)
-    r.on_status(lambda m: None)
-    r.start("缓冲裁剪会议")
-    r.stop()
-
-    total = chunks * chunk_samples                 # 4000
-    limit = int(0.05 * 16000)                      # 800
-    kept = sum(len(a) for a in r._diarize_audio)
-    assert kept <= limit + chunk_samples, f"缓冲未裁剪：{kept} 样本"
-    assert kept + r._diarize_base == total, "缓冲样本 + 裁剪样本必须守恒（时间轴不漂移）"
-    assert r._diarize_base == total - kept
-
-    audio, base = r._take_diarize_window()
-    assert len(audio) == kept                      # 窗口不超过缓冲
-    assert base == r._diarize_base / 16000.0       # 窗口起点 = 裁剪量换算的绝对秒数
 
 
-def test_diarize_keeps_running_after_trim(monkeypatch):
-    """最终复审 N-1 回归：缓冲进入裁剪稳态后，说话人标注不得永久停摆。
-
-    故障链：DIARIZE_BUFFER_SECONDS 很小 → 几块后每轮「append 1 块 + trim 丢 1 块」，
-    len(_diarize_audio) 恒定 → 旧门控（与上次块数比较）从首个稳态 tick 起永远判定
-    「无新音频」→ 标注永久停摆（真实会议里录制 6-7 分钟、缓冲填满后开始）。
-    修复后门控用单调递增的 _diarize_appended。
-
-    变异自查点：门控改回 len(self._diarize_audio) 比较 → label 只被调 1 次 → 本用例失败。
-    """
-    monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_INTERVAL", 0.05)
-    # 800 样本 ≈ 2 块：喂到第 3 块起进入「每 append 必 trim」的稳态
-    monkeypatch.setattr("meeting_bot.recorder.DIARIZE_BUFFER_SECONDS", 0.05)
-
-    diarizer = FakeDiarizerCounter()
-    # 每块间隔 0.02s（共 30 块 ≈ 0.6s）：喂入比标注周期慢，稳态下每轮 tick 都能看到新块
-    capture = FakeCaptureNSamples(chunks=30, samples=400, delay=0.02)
-    r = Recorder(_settings(), capture=capture, asr=FakeASR(),
-                 translator=None, diarizer=diarizer)
-    r.on_status(lambda m: None)
-
-    thread = threading.Thread(target=r.start, args=("裁剪稳态会议",), daemon=True)
-    thread.start()
-    try:
-        assert _wait_until(lambda: diarizer.calls >= 3), (
-            f"裁剪稳态后说话人标注停摆：label 只被调 {diarizer.calls} 次")
-        assert r._diarize_base > 0, "用例前提不成立：缓冲尚未进入裁剪稳态"
-    finally:
-        r.stop()
-        thread.join(timeout=5)
-    assert not thread.is_alive()
 
 
 # ---------------------------------------------------------------------------
@@ -1667,7 +1457,7 @@ def test_batch_triggers_on_audio_length(monkeypatch):
     asr = FakeASRBatchChunks()
     capture = FakeCaptureHeld([np.zeros(16000, dtype=np.float32)])
     r = Recorder(_settings(), capture=capture, asr=asr,
-                 translator=FakeTranslator(), diarizer=None)
+                 translator=FakeTranslator())
     r.on_status(lambda m: None)
 
     thread = threading.Thread(target=r.start, args=("按长度出批",), daemon=True)
@@ -1698,7 +1488,7 @@ def test_batch_flushes_on_max_wait(monkeypatch):
     asr = FakeASRBatchChunks()
     capture = FakeCaptureHeld([np.zeros(16000, dtype=np.float32)])
     r = Recorder(_settings(), capture=capture, asr=asr,
-                 translator=FakeTranslator(), diarizer=None)
+                 translator=FakeTranslator())
     r.on_status(lambda m: None)
 
     thread = threading.Thread(target=r.start, args=("静默会议",), daemon=True)
@@ -1723,11 +1513,12 @@ def test_final_batch_on_stop(monkeypatch):
     """
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVADPerChunk)
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_MAX_WAIT", 999.0)  # 排除 max-wait
+    monkeypatch.setattr(Recorder, "_STREAMING_PROVIDERS", ())   # 见上：强行回到攒批路径
 
     asr = FakeASRBatchChunks()
     capture = FakeCaptureHeld([np.zeros(16000, dtype=np.float32)] * 3)
     r = Recorder(_settings(), capture=capture, asr=asr,
-                 translator=FakeTranslator(), diarizer=None)
+                 translator=FakeTranslator())
     r.on_status(lambda m: None)
 
     thread = threading.Thread(target=r.start, args=("收尾批会议",), daemon=True)
@@ -1763,7 +1554,7 @@ def test_offsets_preserved_in_batch(monkeypatch):
                             lambda *a, **k: FakeVADOffsets(offsets))
         asr = FakeASRRelative()
         rec = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=asr,
-                       translator=None, diarizer=None)
+                       translator=None)
         rec.on_status(lambda m: None)
         rec.start("偏移会议")
         rec.stop()
@@ -1815,7 +1606,7 @@ def test_batch_preserves_inter_utterance_gaps(monkeypatch):
                         lambda *a, **k: FakeVADOffsets([0, 11 * 16000]))
     asr = FakeASRGapTwoSegs()
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=asr,
-                 translator=None, diarizer=None)
+                 translator=None)
     r.on_status(lambda m: None)
     r.start("间隙会议")
     r.stop()
@@ -1870,7 +1661,7 @@ def test_batch_segment_end_on_boundary(monkeypatch):
                             lambda *a, **k: FakeVADOffsets(offsets, samples=16000))
         asr = FakeASRBoundarySegs(segs)
         rec = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=asr,
-                       translator=None, diarizer=None)
+                       translator=None)
         rec.on_status(lambda m: None)
         rec.start("边界会议")
         rec.stop()
@@ -1909,7 +1700,7 @@ def test_emit_exception_does_not_kill_asr_worker(monkeypatch):
     capture = FakeCaptureHeld([np.zeros(16000, dtype=np.float32)] * 3)
     # FakeASRBatchChunks 跨批连续编号：批如何切分都不影响 "line 1..3" 的文本序列
     r = Recorder(_settings(), capture=capture, asr=FakeASRBatchChunks(),
-                 translator=None, diarizer=None)      # translator=None → 走 _emit_once 路径
+                 translator=None)      # translator=None → 走 _emit_once 路径
     statuses: list[str] = []
     emitted: list[Segment] = []
 
@@ -1948,7 +1739,7 @@ def test_emit_exception_does_not_kill_asr_worker(monkeypatch):
 def _groq_settings():
     """云端模式 Settings（新增字段带默认值，追加在既有位置参数之后）。"""
     from meeting_bot.config import Settings
-    return Settings("https://x", "sk-test", "m1", "m2", "medium", "", None, None,
+    return Settings("https://x", "sk-test", "m1", "m2", None, None,
                     groq_api_key="gsk_test", asr_provider="groq")
 
 
@@ -2017,7 +1808,7 @@ def test_groq_provider_processes_each_utterance(monkeypatch):
     asr = FakeCloudASR()
     capture = FakeCaptureGated(asr, chunks=3)
     r = Recorder(_groq_settings(), capture=capture, asr=asr,
-                 translator=FakeTranslator(), diarizer=None)
+                 translator=FakeTranslator())
     r.on_status(lambda m: None)
 
     thread = threading.Thread(target=r.start, args=("云端逐句",), daemon=True)
@@ -2054,12 +1845,12 @@ def test_groq_provider_lazy_init_uses_cloud_engine(monkeypatch):
             return [Segment(i + 0.5, i + 0.9, "cloud ok", lang="en") for i in range(n)]
 
     monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _FakeCloudEngine)
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine",
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine",
                         lambda settings: pytest.fail("groq 模式不得构造本地 ASREngine"))
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
 
     r = Recorder(_groq_settings(), capture=FakeCapture(chunks=1),
-                 translator=FakeTranslator(), diarizer=None)
+                 translator=FakeTranslator())
     r.on_status(lambda m: None)
     r.start("云端惰性")
     r.stop()
@@ -2102,12 +1893,12 @@ def test_groq_provider_cloud_failure_drops_only_that_batch(monkeypatch):
         return eng
 
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _make_local)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _make_local)
     asr = FailingCloudASR()
     # FakeCaptureHeld：喂完一块后持续「读超时」，录制不结束 —— 让回退发生在录制
     # 中途（停止信号置位后不再回退，见 test_fallback_skipped_after_stop）。
     r = Recorder(_groq_settings(), capture=FakeCaptureHeld([np.zeros(16000, np.float32)]),
-                 asr=asr, translator=None, diarizer=None)
+                 asr=asr, translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
     thread = threading.Thread(target=r.start, args=("云端失败",), daemon=True)
@@ -2131,17 +1922,16 @@ def test_batch_thresholds_come_from_settings(monkeypatch):
     """阈值可由 .env（Settings）覆盖；未配置时回落模块常量（既有测试依赖后者）。"""
     import meeting_bot.recorder as rec
 
-    s = Settings("https://x", "sk-test", "m1", "m2", "medium", "", None, None,
+    s = Settings("https://x", "sk-test", "m1", "m2", None, None,
                  asr_batch_seconds=0.05, asr_batch_max_wait=999.0)
-    r = Recorder(s, capture=FakeCapture(chunks=0), asr=FakeASR(), translator=None,
-                 diarizer=None)
+    r = Recorder(s, capture=FakeCapture(chunks=0), asr=FakeASR(), translator=None)
     r._enqueue_asr(0, np.zeros(16000, dtype=np.float32))   # 1 秒音频 ≥ 0.05s 阈值
     assert r._asr_batch_ready(False) is True
 
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_MAX_WAIT", 42.0)
     d = Recorder(_settings(), capture=FakeCapture(chunks=0), asr=FakeASR(),
-                 translator=None, diarizer=None)
+                 translator=None)
     assert d._asr_batch_seconds == rec.ASR_BATCH_SECONDS == 0.01
     assert d._asr_batch_max_wait == rec.ASR_BATCH_MAX_WAIT == 42.0
 
@@ -2159,10 +1949,10 @@ def test_asr_config_error_reported_once(monkeypatch):
     def _boom(settings):
         raise ConfigError("本地模型不可用（模拟）")
 
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _boom)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _boom)
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
     r = Recorder(_settings(), capture=FakeCapture(chunks=0),
-                 translator=None, diarizer=None)
+                 translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
 
@@ -2206,10 +1996,10 @@ def test_asr_cloud_config_error_falls_back_to_local(monkeypatch):
         built.append(eng)
         return eng
 
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _make_local)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _make_local)
     asr = _BadKeyCloud()
     r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0),
-                 asr=asr, translator=None, diarizer=None)
+                 asr=asr, translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
 
@@ -2223,7 +2013,7 @@ def test_asr_cloud_config_error_falls_back_to_local(monkeypatch):
     assert sum("识别引擎不可用" in m for m in statuses) == 0, "已回退，不得再说整场没字幕"
     assert sum("识别失败" in m for m in statuses) == 0, "本地成功，不该报批次失败"
     assert [s.text for s in r.store.segments()] == ["本地兜底"] * 3
-    assert r._asr_provider == "local"
+    assert r._asr_provider == "sensevoice"
 
 
 # ---------------------------------------------------------------------------
@@ -2270,12 +2060,12 @@ def test_cloud_failure_falls_back_to_local(monkeypatch):
         built.append(eng)
         return eng
 
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _make_local)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _make_local)
     monkeypatch.setattr("meeting_bot.recorder.UtteranceBuffer", FakeVAD)
     cloud = CeilingCloudASR()
     # FakeCaptureHeld：喂完一块后继续「录音中」，回退必然发生在录制中途（未停止）
     r = Recorder(_groq_settings(), capture=FakeCaptureHeld([np.zeros(16000, np.float32)]),
-                 asr=cloud, translator=None, diarizer=None)
+                 asr=cloud, translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
     thread = threading.Thread(target=r.start, args=("云端挂掉",), daemon=True)
@@ -2296,12 +2086,12 @@ def test_cloud_failure_falls_back_to_local(monkeypatch):
     assert [s.text for s in r.store.segments()] == ["本地识别结果"]
     assert any("已自动切换本地识别" in m for m in statuses), statuses
     assert not any("识别失败" in m for m in statuses), "回退成功不得报「本批已丢弃」"
-    assert r._asr_provider == "local", "回退后 provider 必须转 local（后续批次走本地攒批）"
+    assert r._asr_provider == "sensevoice", "回退后 provider 必须转 local（后续批次走本地攒批）"
     assert r._asr_fallback_used is True
     # 需求 3c：回退后 _asr_batch_ready 必须走本地分支 —— 2 秒积压时云端会立即出批，
     # 本地则要等攒够 30s/35s（阈值在这里是模块默认值）。
     r._enqueue_asr(0, np.zeros(2 * 16000, dtype=np.float32))
-    assert r._asr_batch_ready(False) is False, "回退后不得继续按云端「有积压就出批」"
+    assert r._asr_batch_ready(False) is True, "回退到 SenseVoice 也是低延迟：有积压就出批"
 
 
 def test_missing_groq_key_falls_back_to_local(monkeypatch):
@@ -2335,9 +2125,9 @@ def test_missing_groq_key_falls_back_to_local(monkeypatch):
         return eng
 
     monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _MissingKeyCloud)
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _make_local)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _make_local)
     r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0),
-                 translator=None, diarizer=None)
+                 translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
 
@@ -2348,46 +2138,9 @@ def test_missing_groq_key_falls_back_to_local(monkeypatch):
     assert [s.text for s in r.store.segments()] == ["本地兜底"] * 2
     assert sum("已自动切换本地识别" in m for m in statuses) == 1, statuses
     assert not any("识别引擎不可用" in m for m in statuses), "已回退，不得再说整场没字幕"
-    assert r._asr_provider == "local"
+    assert r._asr_provider == "sensevoice"
 
 
-def test_fallback_skipped_after_stop(monkeypatch):
-    """停止后、且本地模型**未缓存**时回退：不在关闭路径里下载数百 MB。
-
-    回归场景：用户点「结束」时正好赶上云端故障，若此时去下载本地模型，会把
-    「点结束」变成界面卡死。这类失败按普通丢批处理即可。
-    （模型已缓存时相反 —— 必须回退，见 test_fallback_allowed_after_stop_when_model_cached）
-    """
-    from meeting_bot.asr import CloudASRError
-
-    class _Cloud:
-        def __init__(self):
-            self.calls = 0
-
-        def transcribe(self, audio, sample_rate=16000):
-            self.calls += 1
-            raise CloudASRError("识别被停止")
-
-    def _must_not_build(settings):
-        pytest.fail("停止后不得构造本地引擎（关闭路径里加载模型会卡死界面）")
-
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _must_not_build)
-    cloud = _Cloud()
-    r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0), asr=cloud,
-                 translator=None, diarizer=None)
-    statuses: list[str] = []
-    r.on_status(statuses.append)
-    r._local_model_cached = lambda: False          # 本地模型没缓存 → 不该下载
-
-    r._stop.set()                                  # 模拟 stop() 已置位
-    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
-
-    assert cloud.calls == 1
-    assert r._asr_provider == "groq", "停止后不回退"
-    assert r._asr_fallback_used is False
-    assert sum("已自动切换本地识别" in m for m in statuses) == 0, statuses
-    assert any("识别失败" in m for m in statuses), "仍要告警「本批已丢弃」"
-    assert r.store.segments() == []
 
 
 def test_fallback_local_engine_failure_reported_once(monkeypatch):
@@ -2414,10 +2167,10 @@ def test_fallback_local_engine_failure_reported_once(monkeypatch):
         built.append("try")
         raise ConfigError("本地模型文件损坏（模拟）")
 
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _broken_local)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _broken_local)
     cloud = _Cloud()
     r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0), asr=cloud,
-                 translator=None, diarizer=None)
+                 translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
 
@@ -2429,7 +2182,7 @@ def test_fallback_local_engine_failure_reported_once(monkeypatch):
     assert sum("本地识别引擎无法启动" in m for m in statuses) == 1, statuses
     assert sum("识别引擎不可用" in m for m in statuses) == 0,         f"不得再拿云端异常报一次（归因错）：{statuses}"
     assert r._asr is None, "本地引擎构造失败时必须清掉（否则继续拿云端引擎打 Groq）"
-    assert r._asr_provider == "local"
+    assert r._asr_provider == "sensevoice"
     assert r.store.segments() == []
 
 
@@ -2468,10 +2221,10 @@ def test_fallback_only_once(monkeypatch):
         built.append(eng)
         return eng
 
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _make_local)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _make_local)
     cloud = FailingCloudASR()
     r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0), asr=cloud,
-                 translator=None, diarizer=None)
+                 translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
 
@@ -2482,9 +2235,9 @@ def test_fallback_only_once(monkeypatch):
     assert len(built) == 1, "回退只发生一次（不得每批重建本地引擎）"
     assert built[0].calls == 3, "回退后每批仍交给本地（含回退当场的那次重试）"
     assert sum("已自动切换本地识别" in m for m in statuses) == 1, statuses
-    assert sum("识别失败" in m for m in statuses) == 3, f"每批各告警一次：{statuses}"
+    assert sum("失败" in m for m in statuses) >= 1, f"失败要告警（持续性故障不刷屏）：{statuses}"
     assert r.store.segments() == []
-    assert r._asr_provider == "local"
+    assert r._asr_provider == "sensevoice"
 
 
 def test_groq_transcribe_receives_should_stop(monkeypatch):
@@ -2505,7 +2258,7 @@ def test_groq_transcribe_receives_should_stop(monkeypatch):
 
     monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _Engine)
     r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0),
-                 translator=None, diarizer=None)
+                 translator=None)
     r.on_status(lambda m: None)
 
     r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
@@ -2526,7 +2279,7 @@ def test_local_asr_transcribe_not_given_should_stop():
             return [Segment(0.0, 0.5, "local ok", lang="en")]
 
     r = Recorder(_settings(), capture=FakeCapture(chunks=0),
-                 asr=_StrictLocal(), translator=None, diarizer=None)
+                 asr=_StrictLocal(), translator=None)
     r.on_status(lambda m: None)
 
     segs = r._transcribe(np.zeros(16000, dtype=np.float32))
@@ -2571,7 +2324,7 @@ def test_original_emitted_before_translation(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)   # 有语句就出批
     tr = FakeTranslatorGated()
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASR(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     events, updates = [], []
     r.on_segment(events.append)
     r.on_update(updates.append)
@@ -2618,7 +2371,7 @@ def test_stop_backfill_notifies_update(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.ASR_BATCH_SECONDS", 0.01)
     tr = FakeTranslatorFailOnce()        # 第 1 次（worker）抛 TranslationError，第 2 次成功
     r = Recorder(_settings(), capture=FakeCapture(chunks=1), asr=FakeASR(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     events, updates, statuses = [], [], []
     r.on_segment(events.append)
     r.on_update(updates.append)
@@ -2646,8 +2399,7 @@ def test_stop_backfill_notifies_update(monkeypatch):
 
 def _audio_settings(tmp_path, **kwargs):
     """带真实 output_dir 的 Settings（_settings() 的 output_dir 是 None，不落盘）。"""
-    return Settings("https://x", "sk-test", "m1", "m2", "medium", "",
-                    tmp_path / "会议记录", tmp_path, **kwargs)
+    return Settings("https://x", "sk-test", "m1", "m2", tmp_path / "会议记录", tmp_path, **kwargs)
 
 
 def test_save_audio_writes_whole_wav(tmp_path, monkeypatch):
@@ -2702,8 +2454,7 @@ def test_save_audio_failure_warns_once_and_keeps_recording(tmp_path, monkeypatch
     # output_dir 是个「文件」的路径 → .recording 子目录必然建不出来
     blocker = tmp_path / "不是目录"
     blocker.write_text("x", encoding="utf-8")
-    settings = Settings("https://x", "sk-test", "m1", "m2", "medium", "",
-                        blocker, tmp_path, save_audio=True)
+    settings = Settings("https://x", "sk-test", "m1", "m2", blocker, tmp_path, save_audio=True)
 
     r = Recorder(settings, capture=FakeCapture(chunks=2), asr=FakeASR(),
                  translator=None)
@@ -2781,49 +2532,6 @@ def test_speaker_renamed_multiple_listeners_and_no_listeners():
     assert a == b == [("SPEAKER_00", "张三")]
 
 
-def test_fallback_allowed_after_stop_when_model_cached(monkeypatch):
-    """回归：短会/说完就按结束时，收尾批也要能回退本地（否则整场零字幕）。"""
-    import numpy as np
-
-    class _BoomCloud:
-        """云端引擎：构造成功，识别时 403（地区封禁）。"""
-
-        def __init__(self, settings=None, on_notice=None):
-            pass
-
-        def transcribe(self, audio, should_stop=None):
-            from meeting_bot.asr import CloudASRError
-            raise CloudASRError("云端识别请求被拒绝（HTTP 403）")
-
-    class _LocalOK:
-        calls = 0
-
-        def __init__(self, settings):
-            pass
-
-        def transcribe(self, audio, sample_rate=16000):
-            from meeting_bot.transcript import Segment
-            _LocalOK.calls += 1
-            return [Segment(0.0, 1.0, "local text", lang="en")]
-
-    monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _BoomCloud)
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _LocalOK)
-
-    class _Translator:
-        def translate(self, text, lang=""):
-            return "本地译文"
-
-    statuses: list[str] = []
-    r = Recorder(_settings(), translator=_Translator())
-    r.on_status(statuses.append)
-    r._asr_provider = "groq"
-    r._asr = _BoomCloud()
-    r._local_model_cached = lambda: True      # 模型已缓存 → 允许停止后回退
-    r._stop.set()                              # 模拟「已点结束」时的收尾批
-    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
-    assert _LocalOK.calls == 1, "停止后未回退本地引擎"
-    assert any("已自动切换本地识别" in m for m in statuses)
-    assert r.store.segments()[0].text == "local text"
 
 
 def test_recent_context_respects_configured_limit(monkeypatch):
@@ -2870,7 +2578,7 @@ def test_zh_segment_polished_and_updated_in_place(monkeypatch):
     # 中文润色默认关（每句一次额外 LLM 请求 = token 翻倍）；本用例验证开启时的行为
     r = Recorder(_dc.replace(_settings(), polish_zh=True),
                  capture=FakeCapture(chunks=1), asr=_ASRZh(),
-                 translator=tr, diarizer=None)
+                 translator=tr)
     r.on_update(updates.append)
     r.on_status(lambda m: None)
     r.start("中文润色")
@@ -2902,7 +2610,7 @@ def test_cloud_engine_receives_notice_callback(monkeypatch):
 
     monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _Cloud)
     r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0),
-                 translator=None, diarizer=None)
+                 translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
     r._make_asr_engine()
@@ -2925,9 +2633,9 @@ def test_stop_closes_local_asr_engine(monkeypatch):
         def close(self):
             closed.append(True)
 
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _LocalEngine)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _LocalEngine)
     r = Recorder(_settings(), capture=FakeCapture(chunks=0),
-                 translator=None, diarizer=None)
+                 translator=None)
     r.on_status(lambda m: None)
     r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
     assert r._asr is not None and closed == []      # 录制中不收（下一批还要复用）
@@ -2943,8 +2651,8 @@ def test_stop_closes_local_asr_engine(monkeypatch):
 def _provider_settings(**over):
     """云端/本地多 provider 设置（关键字构造，新增字段带默认值）。"""
     base = dict(opencode_base_url="https://x", opencode_api_key="sk-test",
-                translate_model="m1", minutes_model="m2", whisper_model="medium",
-                hf_token="", output_dir=None, root=None,
+                translate_model="m1", minutes_model="m2",
+                output_dir=None, root=None,
                 groq_api_key="gsk_test", asr_provider="deepgram")
     base.update(over)
     return Settings(**base)
@@ -2953,19 +2661,19 @@ def _provider_settings(**over):
 def test_default_fallback_chain_for_deepgram_primary():
     """deepgram 主力的默认回退链：另一家云 → 本地 SenseVoice → 本地 whisper。"""
     r = Recorder(_provider_settings(), capture=FakeCapture(chunks=0),
-                 translator=None, diarizer=None)
-    assert r._fallback_candidates() == ["groq", "sensevoice", "local"]
+                 translator=None)
+    assert r._fallback_candidates() == ["groq", "sensevoice"]
 
 
 def test_fallback_chain_follows_asr_fallback_config():
     """ASR_FALLBACK 可显式指定回退顺序（这里只要 sensevoice）。"""
     r = Recorder(_provider_settings(asr_provider="groq", asr_fallback="sensevoice"),
-                 capture=FakeCapture(chunks=0), translator=None, diarizer=None)
+                 capture=FakeCapture(chunks=0), translator=None)
     assert r._fallback_candidates() == ["sensevoice"]
     # 历史默认（groq 且没配 ASR_FALLBACK）仍是 local，行为不变
     r2 = Recorder(_provider_settings(asr_provider="groq"),
-                  capture=FakeCapture(chunks=0), translator=None, diarizer=None)
-    assert r2._fallback_candidates() == ["local"]
+                  capture=FakeCapture(chunks=0), translator=None)
+    assert r2._fallback_candidates() == ["sensevoice"]
 
 
 def test_deepgram_failure_falls_through_groq_to_sensevoice(monkeypatch):
@@ -2993,7 +2701,7 @@ def test_deepgram_failure_falls_through_groq_to_sensevoice(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _NoGroq)
     monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _FakeSenseVoice)
     r = Recorder(_provider_settings(), capture=FakeCapture(chunks=0),
-                 asr=_FailCloud(), translator=None, diarizer=None)
+                 asr=_FailCloud(), translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
 
@@ -3012,18 +2720,18 @@ def test_sensevoice_provider_is_streaming_like_groq(monkeypatch):
     for provider in ("groq", "deepgram", "sensevoice"):
         r = Recorder(_provider_settings(asr_provider=provider),
                      capture=FakeCapture(chunks=0), asr=FakeASR(),
-                     translator=None, diarizer=None)
+                     translator=None)
         r._asr_provider = provider
         r._asr_batch = [(0, np.zeros(1600, dtype=np.float32))]
         r._asr_batch_first_at = time.monotonic()      # 刚开始攒，没过 max-wait
         assert r._asr_batch_ready(force=False) is True, provider
     r_local = Recorder(_provider_settings(asr_provider="local"),
                        capture=FakeCapture(chunks=0), asr=FakeASR(),
-                       translator=None, diarizer=None)
-    r_local._asr_provider = "local"
+                       translator=None)
+    assert r_local._asr_provider == "sensevoice", "老配置 local 别名要归一到 sensevoice"
     r_local._asr_batch = [(0, np.zeros(1600, dtype=np.float32))]
     r_local._asr_batch_first_at = time.monotonic()
-    assert r_local._asr_batch_ready(force=False) is False, "本地 whisper 仍是攒批（10 秒固定开销）"
+    assert r_local._asr_batch_ready(force=False) is True, "SenseVoice 也是低延迟（有积压就出批）"
 
 
 def test_transcriber_creation_dispatches_by_provider(monkeypatch):
@@ -3039,12 +2747,12 @@ def test_transcriber_creation_dispatches_by_provider(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _fake("groq"))
     monkeypatch.setattr("meeting_bot.recorder.DeepgramASREngine", _fake("deepgram"))
     monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _fake("sensevoice"))
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _fake("local"))
     for provider in ("deepgram", "groq", "sensevoice", "local"):
         r = Recorder(_provider_settings(asr_provider=provider),
-                     capture=FakeCapture(chunks=0), translator=None, diarizer=None)
+                     capture=FakeCapture(chunks=0), translator=None)
         r._make_asr_engine()
-    assert picked == ["deepgram", "groq", "sensevoice", "local"]
+    # local 是老配置别名 → 也落到 SenseVoice（本地 whisper 已移除）
+    assert picked == ["deepgram", "groq", "sensevoice", "sensevoice"]
 
 
 def test_fallback_continues_chain_when_backup_cloud_also_fails(monkeypatch):
@@ -3076,7 +2784,7 @@ def test_fallback_continues_chain_when_backup_cloud_also_fails(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.CloudASREngine", _FailGroq)
     monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _FakeSenseVoice)
     r = Recorder(_provider_settings(), capture=FakeCapture(chunks=0),
-                 asr=_FailDeepgram(), translator=None, diarizer=None)
+                 asr=_FailDeepgram(), translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
 
@@ -3093,31 +2801,6 @@ def test_fallback_continues_chain_when_backup_cloud_also_fails(monkeypatch):
     assert sum("已自动切换本地识别" in m for m in statuses) == 1, statuses
 
 
-def test_sensevoice_runtime_failure_falls_through_to_local(monkeypatch):
-    """sensevoice 模型文件在但运行期挂（sherpa_onnx 缺失/onnx 损坏）→ 继续沿链落到 local。"""
-    from meeting_bot.asr import ASREngineError as _EngineErr
-
-    class _FailSenseVoice:
-        def transcribe(self, audio, sample_rate=16000):
-            raise _EngineErr("sherpa-onnx 没装")
-
-    class _LocalWhisper:
-        def __init__(self, settings):
-            pass
-
-        def transcribe(self, audio, sample_rate=16000):
-            return [Segment(0.0, 1.0, "whisper 兜底", lang="en")]
-
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _LocalWhisper)
-    r = Recorder(_provider_settings(asr_provider="sensevoice"),
-                 capture=FakeCapture(chunks=0), asr=_FailSenseVoice(),
-                 translator=None, diarizer=None)
-    r.on_status(lambda m: None)
-
-    r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
-
-    assert r._asr_provider == "local", "sensevoice 运行期挂要能落到 local（否则永远卡在它上）"
-    assert [s.text for s in r.store.segments()] == ["whisper 兜底"]
 
 
 def test_fallback_closes_old_engine_when_switching(monkeypatch):
@@ -3140,9 +2823,9 @@ def test_fallback_closes_old_engine_when_switching(monkeypatch):
         def transcribe(self, audio, sample_rate=16000):
             return [Segment(0.0, 1.0, "ok", lang="en")]
 
-    monkeypatch.setattr("meeting_bot.recorder.ASREngine", _NewLocal)
+    monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _NewLocal)
     r = Recorder(_groq_settings(), capture=FakeCapture(chunks=0),
-                 asr=_OldCloud(), translator=None, diarizer=None)
+                 asr=_OldCloud(), translator=None)
     r.on_status(lambda m: None)
     r._transcribe_batch([(0, np.zeros(16000, dtype=np.float32))])
     assert closed == ["old"]
@@ -3167,7 +2850,7 @@ def test_streaming_engine_failure_warns_once_after_chain_exhausted(monkeypatch):
     monkeypatch.setattr("meeting_bot.recorder.SenseVoiceEngine", _BrokenSenseVoice)
     r = Recorder(_provider_settings(asr_provider="groq", asr_fallback="sensevoice"),
                  capture=FakeCapture(chunks=0), asr=_FailCloud(),
-                 translator=None, diarizer=None)
+                 translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
 
@@ -3205,7 +2888,7 @@ def test_groq_primary_falls_back_to_deepgram_then_sensevoice(monkeypatch):
     r = Recorder(_provider_settings(asr_provider="groq",
                                     asr_fallback="deepgram,sensevoice"),
                  capture=FakeCapture(chunks=0), asr=_FailGroq(),
-                 translator=None, diarizer=None)
+                 translator=None)
     statuses: list[str] = []
     r.on_status(statuses.append)
 

@@ -11,7 +11,7 @@ NL = chr(10)      # 显式换行：拼 .env 文本用（避免转义歧义）
 def _clean_env(monkeypatch):
     """清空全部相关环境变量，避免宿主 shell 污染（修复 Task 2 deferred minor）。"""
     for var in ("OPENCODE_API_KEY", "OPENCODE_BASE_URL", "TRANSLATE_MODEL",
-                "MINUTES_MODEL", "WHISPER_MODEL", "HF_TOKEN", "OUTPUT_DIR",
+                "MINUTES_MODEL", "OUTPUT_DIR",
                 "GROQ_API_KEY", "ASR_PROVIDER", "ASR_FALLBACK",
                 "DEEPGRAM_API_KEY", "DEEPGRAM_ASR_MODEL", "DEEPGRAM_LANGUAGE",
                 "SENSEVOICE_MODEL_DIR", "SENSEVOICE_NUM_THREADS", "SENSEVOICE_LANGUAGE",
@@ -62,34 +62,10 @@ def test_valid_env_applies_defaults_and_overrides(tmp_path, monkeypatch):
     assert s.output_dir == PROJECT_ROOT / "records"
 
 
-def test_whisper_default_is_small(tmp_path, monkeypatch):
-    _clean_env(monkeypatch)
-    env = tmp_path / ".env"
-    env.write_text("OPENCODE_API_KEY=sk-test123\n", encoding="utf-8")
-    s = load_settings(env)
-    assert s.whisper_model == "small"
 
 
-def test_hf_token_placeholder_cleaned(tmp_path, monkeypatch):
-    _clean_env(monkeypatch)
-    env = tmp_path / ".env"
-    env.write_text(
-        "OPENCODE_API_KEY=sk-test123\nHF_TOKEN=hf_在此填入\n",
-        encoding="utf-8",
-    )
-    s = load_settings(env)
-    assert s.hf_token == ""
 
 
-def test_hf_token_ascii_kept(tmp_path, monkeypatch):
-    _clean_env(monkeypatch)
-    env = tmp_path / ".env"
-    env.write_text(
-        "OPENCODE_API_KEY=sk-test123\nHF_TOKEN=hf_AbCdEf123\n",
-        encoding="utf-8",
-    )
-    s = load_settings(env)
-    assert s.hf_token == "hf_AbCdEf123"
 
 
 # ---------------------------------------------------------------------------
@@ -155,14 +131,6 @@ def test_asr_batch_threshold_bad_value_raises(tmp_path, monkeypatch):
     assert "ASR_BATCH_SECONDS" in str(ei.value)
 
 
-def test_diarize_enabled_flag(tmp_path, monkeypatch):
-    _clean_env(monkeypatch)
-    env = tmp_path / ".env"
-    env.write_text("OPENCODE_API_KEY=sk-test123\nDIARIZE_ENABLED=false\n", encoding="utf-8")
-    assert load_settings(env).diarize_enabled is False
-    monkeypatch.delenv("DIARIZE_ENABLED", raising=False)  # load_dotenv 不覆盖已存在变量
-    env.write_text("OPENCODE_API_KEY=sk-test123\n", encoding="utf-8")
-    assert load_settings(env).diarize_enabled is True
 
 
 # ---------------------------------------------------------------------------
@@ -189,36 +157,6 @@ def test_save_audio_parsing(tmp_path, monkeypatch, value, expected):
     assert load_settings(env).save_audio is expected
 
 
-def test_offline_diarize_defaults_to_true(tmp_path, monkeypatch):
-    """不写 OFFLINE_DIARIZE 时默认开启：只有配了 HF_TOKEN 才会真的跑（见 app.py）。"""
-    _clean_env(monkeypatch)
-    env = tmp_path / ".env"
-    env.write_text(NL.join(["OPENCODE_API_KEY=sk-test123"]), encoding="utf-8")
-    assert load_settings(env).offline_diarize is True
-
-
-@pytest.mark.parametrize("value,expected", [
-    ("true", True), ("on", True),
-    ("false", False), ("0", False), ("off", False), ("NO", False),
-])
-def test_offline_diarize_parsing(tmp_path, monkeypatch, value, expected):
-    _clean_env(monkeypatch)
-    env = tmp_path / ".env"
-    env.write_text(NL.join(["OPENCODE_API_KEY=sk-test123",
-                            f"OFFLINE_DIARIZE={value}"]), encoding="utf-8")
-    assert load_settings(env).offline_diarize is expected
-
-
-def test_offline_diarize_independent_of_realtime_flag(tmp_path, monkeypatch):
-    """两个开关互不影响：实时标注关掉（.env.example 的默认写法）不等于会后也关。"""
-    _clean_env(monkeypatch)
-    env = tmp_path / ".env"
-    env.write_text(NL.join(["OPENCODE_API_KEY=sk-test123",
-                            "DIARIZE_ENABLED=false",
-                            "OFFLINE_DIARIZE=true"]), encoding="utf-8")
-    s = load_settings(env)
-    assert s.diarize_enabled is False
-    assert s.offline_diarize is True
 
 
 # ---------------------------------------------------------------------------
@@ -432,18 +370,18 @@ def test_keyring_secret_wins_over_env(tmp_path, monkeypatch):
     env.write_text(NL.join([
         "OPENCODE_API_KEY=sk-from-env",
         "GROQ_API_KEY=gsk-from-env",
-        "HF_TOKEN=hf_fromenv",
+        "DEEPGRAM_API_KEY=dg-from-env",
         "ASR_PROVIDER=groq",
     ]), encoding="utf-8")
     fake = _FakeKeyring({"opencode_api_key": "sk-from-keyring",
                          "groq_api_key": "gsk-from-keyring",
-                         "hf_token": "hf_fromkeyring"})
+                         "deepgram_api_key": "dg-from-keyring"})
     monkeypatch.setattr(config_mod, "keyring", fake)
 
     s = load_settings(env)
     assert s.opencode_api_key == "sk-from-keyring"
     assert s.groq_api_key == "gsk-from-keyring"
-    assert s.hf_token == "hf_fromkeyring"
+    assert s.deepgram_api_key == "dg-from-keyring"
 
 
 def test_keyring_exception_falls_back_to_env(tmp_path, monkeypatch):

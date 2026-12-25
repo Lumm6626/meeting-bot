@@ -119,9 +119,9 @@ asr_result: list[dict] = []
 if utts_audio:
     log("加载识别模型（small，约 2s）…")
     try:
-        from meeting_bot.asr import ASREngine
+        from meeting_bot.asr import SenseVoiceEngine
         from meeting_bot.config import load_settings
-        eng = ASREngine(load_settings())
+        eng = SenseVoiceEngine(load_settings())
         for i in range(min(2, len(utts_audio))):
             u = utts[i]
             log(f"识别第 {i + 1} 句（{u['len_s']}s）…")

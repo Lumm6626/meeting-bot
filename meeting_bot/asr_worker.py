@@ -7,10 +7,7 @@
 （本地模式、云端识别失败后的自动回退）一律走本子进程 —— 与 ``diarize_worker``
 同一套路：子进程崩了只表现为「这一批识别失败」，主程序活着，下一批还能重启。
 
-两种引擎（``--engine``）：
-- ``whisper``（默认）：faster-whisper，准但本机 CPU 每次调用固定开销 ~10 秒，
-  只适合批处理；
-- ``sensevoice``：sherpa-onnx + SenseVoice-Small（中英日韩粤，onnx int8）。
+引擎：sherpa-onnx + SenseVoice-Small（中英日韩粤，onnx int8）。
   本机实测 RTF ~0.12（2 秒音频 0.2 秒、5 秒 0.7 秒）→ VAD 断句后当即可出字幕，
   是无配额低延迟的本地方案（模型目录见 ``--sense-voice-dir``）。
 
@@ -35,10 +32,6 @@ import types
 from typing import Callable, Iterable, TextIO
 
 
-def _build_whisper(model_name: str):
-    """faster-whisper：只有子进程才 import faster_whisper / ctranslate2。"""
-    from faster_whisper import WhisperModel
-    return WhisperModel(model_name, device="cpu", compute_type="int8")
 
 
 def _build_sense_voice(model_dir: str, num_threads: int = 4, language: str = "auto"):
@@ -179,17 +172,17 @@ def serve(build_model: Callable[[], object], lines: Iterable[str], out: TextIO) 
 
 
 def _build_model(args) -> Callable[[], object]:
-    """根据 --engine 返回一个「何时真正加载模型」的工厂（首次请求才加载）。"""
-    engine = (args.engine or "whisper").strip().lower()
-    if engine == "sensevoice":
-        return lambda: _build_sense_voice(args.sense_voice_dir, args.threads, args.language)
-    return lambda: _build_whisper(args.model)
+    """返回「何时真正加载模型」的工厂（首次请求才加载）。
+
+    2026-12-25 起只保留 SenseVoice（本地 whisper 已移除：省下 faster-whisper /
+    ctranslate2 / av 约 150MB 依赖 + 0.5GB 缓存，而 SenseVoice 又快又准）。
+    """
+    return lambda: _build_sense_voice(args.sense_voice_dir, args.threads, args.language)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="本地语音识别子进程（whisper / sensevoice）")
-    parser.add_argument("--engine", default="whisper", choices=("whisper", "sensevoice"))
-    parser.add_argument("--model", default="small")
+    parser = argparse.ArgumentParser(description="本地语音识别子进程（SenseVoice）")
+    parser.add_argument("--engine", default="sensevoice", choices=("sensevoice",))
     parser.add_argument("--sense-voice-dir", default="")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--language", default="auto")

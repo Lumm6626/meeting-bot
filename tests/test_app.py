@@ -99,8 +99,7 @@ def _settings(tmp_path, audio_source: str = "both") -> Settings:
     # background_after_stop=False：这些用例大多断言「结束后弹完成/失败对话框」，
     # 也就是窗口留在桌面上的老语义。后台静默那套行为在专门用例里显式打开。
     return dataclasses.replace(
-        Settings("https://example.invalid/v1", "sk-fake", "m1", "m2", "medium",
-                 "", tmp_path / "会议记录", tmp_path, audio_source=audio_source),
+        Settings("https://example.invalid/v1", "sk-fake", "m1", "m2", tmp_path / "会议记录", tmp_path, audio_source=audio_source),
         background_after_stop=False)
 
 
@@ -463,116 +462,12 @@ def _fake_diarize_tools(monkeypatch, calls, spans=None, fast=False):
                             lambda self, recorder: None)
 
 
-def test_finish_runs_offline_diarize_and_re_exports(win, qapp, dialogs, monkeypatch, tmp_path):
-    """配了 HF_TOKEN：finish 流程先出初版，再后台标注并重新导出（共两次 export_all）。
-
-    断言四条不变量：① 初版 + 标注版各导一次；② 标注线程读到的是整场 wav（16kHz）；
-    ③ 期间状态栏出现「标注」提示；④ bridge.diarized 报告成功。
-    """
-    exports, export_threads, calls, diarized, statuses = [], [], {}, [], []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-
-    win.bridge.diarized.connect(lambda ok, msg: diarized.append((ok, msg)))
-    win.bridge.status.connect(statuses.append)
-
-    win._stop()
-
-    assert _pump_until(qapp, lambda: len(exports) == 2 and bool(diarized), timeout=15.0), (
-        f"会后标注未完成：exports={len(exports)} diarized={diarized} statuses={statuses}")
-    # ① 初版（finish 线程）+ 标注版（会后线程）
-    assert "subprocess" in calls and "assigned" in calls
-    # ② 整场 wav：16000 采样、16000 样本（1 秒）
-    assert calls["subprocess"]["wav"].endswith(".wav")   # 整场 wav 交给了子进程
-    # 语句被标上说话人（重新导出时才带得出来）
-    assert recorder.store.segments()[0].speaker == "SPEAKER_00"
-    assert calls["assigned"] is True
-    # ③ 期间提示 + ④ 完成信号
-    assert any("标注" in m for m in statuses), f"状态栏没提示标注中：{statuses}"
-    assert any("0.5~1.5 倍" in m for m in statuses)
-    assert diarized[0][0] is True and "已更新逐字稿" in diarized[0][1]
-    assert "标注" in win.status.text()
-    # 标注是「覆盖同名产物」：两次导出必须拿到同一个 store / title / 时间
-    assert exports[0]["store"] is exports[1]["store"] is recorder.store
-    assert exports[0]["title"] == exports[1]["title"] == win.title_input.text().strip()
-    assert exports[0]["started_at"] == exports[1]["started_at"] == recorder.started_at
 
 
-def test_offline_diarize_skipped_without_hf_token(win, qapp, dialogs, monkeypatch, tmp_path):
-    """没有 HF_TOKEN：只出初版产物，绝不起标注线程（无模型可用）。"""
-    exports, export_threads, calls, diarized = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    win.settings = dataclasses.replace(win.settings, hf_token="")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-
-    win.bridge.diarized.connect(lambda ok, msg: diarized.append((ok, msg)))
-    win._stop()
-
-    assert _pump_until(qapp, lambda: bool(exports) and win.start_btn.isEnabled())
-    # 再给标注线程一段机会（若被误触发，第二次 export 会在这期间出现）
-    deadline = time.time() + 0.5
-    while time.time() < deadline:
-        qapp.processEvents()
-        time.sleep(0.01)
-
-    assert len(exports) == 1, f"无 token 却触发了会后标注：{len(exports)} 次导出"
-    assert "init" not in calls and not diarized
 
 
-def test_offline_diarize_skipped_without_audio(win, qapp, dialogs, monkeypatch):
-    """配了 token 但没落盘音频（SAVE_AUDIO=false）：跳过并提示一句，不报错。"""
-    exports, export_threads, calls, statuses = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-
-    recorder = _DiarizableRecorder(None)
-    _prepare_recording(win, recorder)
-
-    win.bridge.status.connect(statuses.append)
-    win._stop()
-
-    assert _pump_until(qapp, lambda: bool(exports) and win.start_btn.isEnabled())
-    deadline = time.time() + 0.5
-    while time.time() < deadline:
-        qapp.processEvents()
-        time.sleep(0.01)
-
-    assert len(exports) == 1
-    assert "init" not in calls
-    assert any("SAVE_AUDIO" in m for m in statuses), f"未提示缺音频：{statuses}"
 
 
-def test_offline_diarize_failure_only_warns(win, qapp, dialogs, monkeypatch, tmp_path):
-    """标注失败（模型起不来等）：只发 diarized(False) 告警，不抛穿线程、不改产物。"""
-    exports, export_threads, diarized = [], [], []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-
-    def _boom_subprocess(self, audio_path, num_speakers, timeout):
-        raise RuntimeError("模型下载失败")
-
-    monkeypatch.setattr(appmod.MainWindow, "_run_diarizer_subprocess", _boom_subprocess)
-    monkeypatch.setattr(appmod, "assign_speakers", lambda segs, spans: segs)
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-
-    win.bridge.diarized.connect(lambda ok, msg: diarized.append((ok, msg)))
-    win._stop()
-
-    assert _pump_until(qapp, lambda: bool(diarized), timeout=15.0)
-    ok, msg = diarized[0]
-    assert ok is False and "模型下载失败" in msg
-    assert len(exports) == 1, "标注失败后不应重新导出（产物保持初版）"
-    assert len(recorder.store.segments()) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -993,7 +888,7 @@ def _install_fake_stack(monkeypatch):
         return cap
 
     def _recorder_factory(settings, session_id=None, capture=None, asr=None,
-                          translator=None, diarizer=None, audio_source=None,
+                          translator=None, audio_source=None,
                           store=None):
         rec = _FakeStartedRecorder(settings, capture=capture, audio_source=audio_source)
         made["recorder"].append(rec)
@@ -1006,7 +901,6 @@ def _install_fake_stack(monkeypatch):
     monkeypatch.setattr(appmod, "AudioCapture", _capture_factory)
     monkeypatch.setattr(appmod, "Recorder", _recorder_factory)
     monkeypatch.setattr(appmod, "Translator", _translator_factory)
-    monkeypatch.setattr(appmod, "Diarizer", lambda settings: None)   # 无说话人，不影响录制
     return made
 
 
@@ -1159,10 +1053,10 @@ def test_bridge_update_signal_forwarded_to_subtitle(win, qapp):
 def _themed_settings(tmp_path, **kwargs) -> Settings:
     """带主题相关字段的 Settings（默认取 .env.example 的值）。"""
     kw = dict(asr_provider="local", audio_source="both",
-              translate_model="deepseek-v4-flash", whisper_model="small")
+              translate_model="deepseek-v4-flash")
     kw.update(kwargs)
     return Settings("https://example.invalid/v1", "sk-fake", kw["translate_model"],
-                    "deepseek-v4-pro", kw["whisper_model"], "",
+                    "deepseek-v4-pro",
                     tmp_path / "会议记录", tmp_path,
                     asr_provider=kw["asr_provider"], audio_source=kw["audio_source"])
 
@@ -1182,10 +1076,10 @@ def test_config_badges_reflect_settings(qapp, tmp_path):
          ("识别 · Groq 云端", "音频 · 自动双路", "翻译 · v4-flash")),
         (dict(asr_provider="local", audio_source="speaker",
               translate_model="deepseek-v4-pro"),
-         ("识别 · 本地 small", "音频 · 仅系统声音", "翻译 · v4-pro")),
+         ("识别 · 本地 SenseVoice", "音频 · 仅系统声音", "翻译 · v4-pro")),
         (dict(asr_provider="local", audio_source="mic",
               translate_model="gpt-4o-mini"),
-         ("识别 · 本地 small", "音频 · 仅麦克风", "翻译 · gpt-4o-mini")),
+         ("识别 · 本地 SenseVoice", "音频 · 仅麦克风", "翻译 · gpt-4o-mini")),
     ]
     for kwargs, expected in cases:
         w = MainWindow(_themed_settings(tmp_path, **kwargs))
@@ -1732,113 +1626,12 @@ def _questions(recorded):
     return [d for d in recorded if d[0] == "question"]
 
 
-def test_offline_diarize_suggests_known_speaker_and_applies(
-        win, qapp, dialogs, monkeypatch, tmp_path):
-    """会后认出熟人 → 标记面板预填建议名 → 用户确认后：改名/入声纹库/重导产物。"""
-    exports, export_threads, calls, seen = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    calls["embeddings"] = {"SPEAKER_00": VEC}
-    library = _FakeVoiceprints(hits=[("张总", 0.83)])
-    win._voiceprints = library
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win.bridge.speaker_suggestions.connect(seen.append)
-
-    win._stop()
-    assert _pump_until(qapp, lambda: bool(appmod.SpeakerLabelDialog.instances),
-                       timeout=15.0), f"标记面板未弹出：seen={seen}"
-
-    # ① 信号契约：{label: (姓名, 分数)}
-    assert seen == [{"SPEAKER_00": ("张总", 0.83)}]
-    # ② 面板数据：建议名预填 + 有示例发言 + 句数
-    panel = appmod.SpeakerLabelDialog.instances[0]["speakers"][0]
-    assert panel["label"] == "SPEAKER_00"
-    assert panel["suggest"] == "张总"
-    assert panel["count"] == 1
-    assert panel["samples"], "面板必须给示例发言供人工对照"
-    # ③ 用户点「保存」→ 应用名字
-    win._apply_label_names({"SPEAKER_00": "张总"})
-    assert recorder.store.display_name("SPEAKER_00") == "张总"
-    assert library.added == [("张总", VEC)]
-    assert library.saves >= 1
-    # ④ 认人不影响产物：初版 + 标注版各导出一次（改名后的重导出是异步、此处不计）
-    assert len(exports) == 2
 
 
-def test_offline_diarize_suggestion_declined_keeps_labels(
-        win, qapp, dialogs, monkeypatch, tmp_path):
-    """标记面板不保存：标签保持原样、不入库；但向量留着（下次命名时学）。"""
-    exports, export_threads, calls, seen = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    calls["embeddings"] = {"SPEAKER_00": VEC}
-    library = _FakeVoiceprints(hits=[("张总", 0.83)])
-    win._voiceprints = library
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win.bridge.speaker_suggestions.connect(seen.append)
-
-    win._stop()
-    assert _pump_until(qapp, lambda: bool(appmod.SpeakerLabelDialog.instances),
-                       timeout=15.0), "标记面板未弹出"
-
-    assert recorder.store.display_name("SPEAKER_00") == "发言人A"   # 未命名 → 发言人A
-    assert library.added == []                                         # 没名字就不入库
-    assert "SPEAKER_00" in win._pending_vectors                        # 向量留着
-    assert win._suggestion_names == {"SPEAKER_00": "张总"}             # 供纠正用
 
 
-def test_offline_diarize_without_embeddings_skips_recognition(
-        win, qapp, dialogs, monkeypatch, tmp_path):
-    """声纹算不出来（没 token / 没音频 / 模型挂）：不弹框、不发建议，产物照常更新。"""
-    recorded, _answer = dialogs
-    exports, export_threads, calls, seen = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    _fake_embeddings(monkeypatch, {})
-    library = _FakeVoiceprints(hits=[("张总", 0.83)])
-    win._voiceprints = library
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win.bridge.speaker_suggestions.connect(seen.append)
-
-    win._stop()
-    assert _pump_until(qapp, lambda: len(exports) == 2 and win.start_btn.isEnabled())
-    deadline = time.time() + 0.3
-    while time.time() < deadline:
-        qapp.processEvents()
-        time.sleep(0.01)
-
-    assert seen == [] and _questions(recorded) == []
-    assert library.added == [] and library.thresholds == []
 
 
-def test_voiceprint_disabled_skips_whole_path(win, qapp, dialogs, monkeypatch, tmp_path):
-    """.env 里 VOICEPRINT_ENABLED=false：连向量都不算（省时间），一切照旧。"""
-    exports, export_threads, calls, seen = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    emb = _fake_embeddings(monkeypatch, {"SPEAKER_00": VEC})
-    library = _FakeVoiceprints(hits=[("张总", 0.83)])
-    win._voiceprints = library
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken",
-                                       voiceprint_enabled=False)
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win.bridge.speaker_suggestions.connect(seen.append)
-
-    win._stop()
-    assert _pump_until(qapp, lambda: len(exports) == 2 and win.start_btn.isEnabled())
-    assert emb == []            # 开关关掉就别白算声纹
-    assert seen == [] and library.thresholds == []
 
 
 def _rename_setup(win, library, label="SPEAKER_00", suggested="", vector=VEC):
@@ -1914,162 +1707,18 @@ def test_adopt_vector_does_not_duplicate_same_name(win, qapp):
     assert library.penalized == []
 
 
-def test_correcting_auto_applied_name_relearns(win, qapp, dialogs):
-    """面板保存了建议名「张总」，随后用户发现认错改成「李四」：
-    剔除张总那条误样本，并把同一条向量记到李四名下。"""
-    recorded, answer = dialogs
-    library = _FakeVoiceprints(hits=[("张总", 0.83)])
-    rec = _rename_setup(win, library, vector=VEC)
-    win._pending_vectors = {"SPEAKER_00": VEC}
-
-    win._on_speaker_suggestions({"SPEAKER_00": ("张总", 0.83)})
-    win._apply_label_names({"SPEAKER_00": "张总"})     # 面板保存（用户先接受建议）
-    assert rec.store.display_name("SPEAKER_00") == "张总"
-    assert library.added == [("张总", VEC)]
-
-    _rename_in_table(win, "SPEAKER_00", "李四")        # 用户发现认错了
-
-    assert library.penalized == [("张总", VEC)], "误归属样本没被剔除"
-    assert library.added[-1] == ("李四", VEC), "同一条向量没记到正确的人名下"
-    assert rec.store.display_name("SPEAKER_00") == "李四"
 
 
-def test_voiceprint_embedding_has_hard_deadline(win, qapp, dialogs, monkeypatch, tmp_path):
-    """模型下载 / 网络卡住：按超时放弃，产物照常导出（声纹绝不能拖住交付）。"""
-    exports, export_threads, calls, seen = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    monkeypatch.setattr(appmod, "VOICEPRINT_TIMEOUT", 0.05)
-
-    def hang(*_a, **_k):
-        time.sleep(2.0)                 # 比超时更长
-        return {"SPEAKER_00": VEC}
-
-    monkeypatch.setattr(appmod, "compute_speaker_embeddings", hang)
-    library = _FakeVoiceprints(hits=[("张总", 0.83)])
-    win._voiceprints = library
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win.bridge.speaker_suggestions.connect(seen.append)
-
-    started = time.time()
-    win._stop()
-    assert _pump_until(qapp, lambda: len(exports) == 2 and win.start_btn.isEnabled(),
-                       timeout=15.0)
-    assert time.time() - started < 5.0, "声纹卡住时把产物一起拖住了"
-    assert seen == [] and library.thresholds == []
-    assert recorder.store.display_name("SPEAKER_00") == "发言人A"
 
 
-def test_voiceprint_token_comes_from_settings(win, qapp, dialogs, monkeypatch, tmp_path):
-    """标注/声纹在子进程里跑：token 由子进程从 settings 读取，主进程只派发任务。"""
-    exports, export_threads, calls = [], [], {}
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    win._voiceprints = _FakeVoiceprints()
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_from_keyring")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win._stop()
-
-    assert _pump_until(qapp, lambda: bool(calls.get("subprocess")), timeout=15.0)
-    assert calls["subprocess"]["wav"].endswith(".wav")
-    assert len(exports) == 2, "初版 + 标注版各导出一次"
 
 
-def test_voiceprint_embedding_has_hard_deadline(win, qapp, dialogs, monkeypatch, tmp_path):
-    """模型下载 / 网络卡住：按超时放弃，产物照常导出（声纹绝不能拖住交付）。"""
-    exports, export_threads, calls, seen = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    monkeypatch.setattr(appmod, "VOICEPRINT_TIMEOUT", 0.05)
-
-    def hang(*_a, **_k):
-        time.sleep(2.0)                 # 比超时更长
-        return {"SPEAKER_00": VEC}
-
-    monkeypatch.setattr(appmod, "compute_speaker_embeddings", hang)
-    library = _FakeVoiceprints(hits=[("张总", 0.83)])
-    win._voiceprints = library
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win.bridge.speaker_suggestions.connect(seen.append)
-
-    started = time.time()
-    win._stop()
-    assert _pump_until(qapp, lambda: len(exports) == 2 and win.start_btn.isEnabled(),
-                       timeout=15.0)
-    assert time.time() - started < 5.0, "声纹卡住时把产物一起拖住了"
-    assert seen == [] and library.thresholds == []
-    assert recorder.store.display_name("SPEAKER_00") == "发言人A"
 
 
-def test_voiceprint_token_comes_from_settings(win, qapp, dialogs, monkeypatch, tmp_path):
-    """标注/声纹在子进程里跑：token 由子进程从 settings 读取，主进程只派发任务。"""
-    exports, export_threads, calls = [], [], {}
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    win._voiceprints = _FakeVoiceprints()
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_from_keyring")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win._stop()
-
-    assert _pump_until(qapp, lambda: bool(calls.get("subprocess")), timeout=15.0)
-    assert calls["subprocess"]["wav"].endswith(".wav")
-    assert len(exports) == 2, "初版 + 标注版各导出一次"
 
 
-def test_voiceprint_embedding_has_hard_deadline(win, qapp, dialogs, monkeypatch, tmp_path):
-    """模型下载 / 网络卡住：按超时放弃，产物照常导出（声纹绝不能拖住交付）。"""
-    exports, export_threads, calls, seen = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    monkeypatch.setattr(appmod, "VOICEPRINT_TIMEOUT", 0.05)
-
-    def hang(*_a, **_k):
-        time.sleep(2.0)                 # 比超时更长
-        return {"SPEAKER_00": VEC}
-
-    monkeypatch.setattr(appmod, "compute_speaker_embeddings", hang)
-    library = _FakeVoiceprints(hits=[("张总", 0.83)])
-    win._voiceprints = library
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win.bridge.speaker_suggestions.connect(seen.append)
-
-    started = time.time()
-    win._stop()
-    assert _pump_until(qapp, lambda: len(exports) == 2 and win.start_btn.isEnabled(),
-                       timeout=15.0)
-    assert time.time() - started < 5.0, "声纹卡住时把产物一起拖住了"
-    assert seen == [] and library.thresholds == []
-    assert recorder.store.display_name("SPEAKER_00") == "发言人A"
 
 
-def test_voiceprint_token_comes_from_settings(win, qapp, dialogs, monkeypatch, tmp_path):
-    """标注/声纹在子进程里跑：token 由子进程从 settings 读取，主进程只派发任务。"""
-    exports, export_threads, calls = [], [], {}
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
-    win._voiceprints = _FakeVoiceprints()
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_from_keyring")
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win._stop()
-
-    assert _pump_until(qapp, lambda: bool(calls.get("subprocess")), timeout=15.0)
-    assert calls["subprocess"]["wav"].endswith(".wav")
-    assert len(exports) == 2, "初版 + 标注版各导出一次"
 
 
 # ---------------------------------------------------------------------------
@@ -2196,46 +1845,6 @@ def test_find_last_recording_picks_latest_wav(tmp_path):
     assert found is not None and found[0].name == "rec_new.wav"
 
 
-def test_label_num_speakers_passed_to_diarizer(win, monkeypatch):
-    """「标注说话人」把用户填的人数透传给 Diarizer.label(num_speakers=...)。"""
-    import numpy as np
-    calls = {}
-
-    class _Diar:
-        def __init__(self, settings):
-            pass
-
-        def label(self, audio, sample_rate=16000, num_speakers=None):
-            calls["num"] = num_speakers
-            return [(0.0, 5.0, "SPEAKER_00")]
-
-    monkeypatch.setattr("meeting_bot.app.assign_speakers",
-                        __import__("meeting_bot.diarization", fromlist=["assign_speakers"]).assign_speakers)
-    rs = {}
-    def _fake_sub(self, audio_path, num_speakers, timeout):
-        rs["num_speakers"] = num_speakers
-        return {"spans": [(0.0, 5.0, "SPEAKER_00")], "embeddings": {}}
-    monkeypatch.setattr(appmod.MainWindow, "_run_diarizer_subprocess", _fake_sub)
-    monkeypatch.setattr("meeting_bot.app.export_all", lambda *a, **k: (Path("t.md"), Path("m.docx")))
-    monkeypatch.setattr("meeting_bot.app.QInputDialog.getInt",
-                        staticmethod(lambda *a, **k: (3, True)))
-    monkeypatch.setattr("meeting_bot.app.OFFLINE_DIARIZED_DONE", "done")
-    monkeypatch.setattr(win, "_collect_voiceprints", lambda *a, **k: None)
-
-    wav = win.settings.output_dir / "x.wav"
-    wav.parent.mkdir(parents=True, exist_ok=True)
-    wav.write_bytes(b"RIFF")
-    win._last_session = {"audio": wav, "store": win.recorder.store if win.recorder else None}
-    # 没有 recorder 时用临时 store
-    win._last_session["store"] = None
-    from meeting_bot.transcript import TranscriptStore
-    win._last_session["store"] = TranscriptStore()
-    seg = win._last_session["store"].add(0.0, 4.0, "hello", lang="en")
-
-    win._label_worker(wav, win._last_session["store"], "测试",
-                      __import__("datetime").datetime.now(), 3, None)
-    assert rs["num_speakers"] == 3, "人数未透传给标注子进程"
-    assert win._last_session["store"].segments()[0].speaker == "SPEAKER_00"
 
 
 def test_speaker_hint_visibility_tracks_labels(win):
@@ -2368,8 +1977,7 @@ def test_fast_identify_names_applied_before_export(
     exports, export_threads, calls, statuses = [], [], {}, []
     monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
     _fake_fast_diarizer(monkeypatch, calls)
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken",
-                                       fast_diarize=True)
+    win.settings = dataclasses.replace(win.settings, fast_diarize=True)
     added = {}
 
     class _FakePrints:
@@ -2412,34 +2020,15 @@ def test_fast_identify_names_applied_before_export(
     assert any("认出熟人" in m for m in statuses), statuses
 
 
-def test_fast_identify_skipped_when_disabled(win, qapp, dialogs, monkeypatch, tmp_path):
-    """FAST_DIARIZE=false：不跑快速认人，走「初版导出 → 后台全量标注 → 重导」。"""
-    exports, export_threads, calls, diarized = [], [], {}, []
-    monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)          # fast=False：快速认人返回 None
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken",
-                                       fast_diarize=False)
-
-    recorder = _DiarizableRecorder(_write_wav(tmp_path))
-    _prepare_recording(win, recorder)
-    win.bridge.diarized.connect(lambda ok, msg: diarized.append((ok, msg)))
-
-    win._stop()
-
-    assert _pump_until(qapp, lambda: len(exports) == 2 and bool(diarized), timeout=15.0), (
-        f"关掉快速认人后应回到两次导出：exports={len(exports)}")
-    assert calls["subprocess"]["extra_args"] == []       # 传的是全量标注参数
 
 
-def test_fast_identify_failure_falls_back_to_full_diarize(
+def test_fast_identify_failure_does_not_block_export(
         win, qapp, dialogs, monkeypatch, tmp_path):
-    """快速认人返回空（子进程失败/超时）：不能吞掉发言人标注，仍走全量标注。"""
+    """快速认人返回空（模型缺失/失败）：产物照出（全量 pyannote 支路已移除）。"""
     exports, export_threads, calls, diarized = [], [], {}, []
     monkeypatch.setattr(appmod, "export_all", _export_stub(exports, export_threads))
-    _fake_diarize_tools(monkeypatch, calls)
     _fake_fast_diarizer(monkeypatch, calls, payload={"spans": [], "names": {}})
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken",
-                                       fast_diarize=True)
+    win.settings = dataclasses.replace(win.settings, fast_diarize=True)
 
     recorder = _DiarizableRecorder(_write_wav(tmp_path))
     _prepare_recording(win, recorder)
@@ -2447,9 +2036,10 @@ def test_fast_identify_failure_falls_back_to_full_diarize(
 
     win._stop()
 
-    assert _pump_until(qapp, lambda: len(exports) == 2 and bool(diarized), timeout=15.0), (
-        f"快速失败后应回落到全量标注：exports={len(exports)} diarized={diarized}")
-    assert diarized[0][0] is True
+    # 产物照出（一次导出）；分人失败不再有「全量 pyannote」兜底（那套依赖已移除）
+    assert _pump_until(qapp, lambda: len(exports) == 1 and win.start_btn.isEnabled(),
+                       timeout=15.0), f"exports={len(exports)}"
+    assert not diarized, "不该再冒出一个「全量标注完成」"
 
 
 def test_next_speaker_index_avoids_collision(win):
@@ -2831,7 +2421,7 @@ def _install_fast_label_doubles(monkeypatch, tmp_path, payload=None, boom=None):
 def test_label_speakers_runs_fast_path_then_opens_panel(win, qapp, monkeypatch, tmp_path):
     """没有声纹标签的场次：点「复核发言人」先跑快速分人（秒级），出结果自动弹面板。"""
     store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path)
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
+    win.settings = dataclasses.replace(win.settings)
     win._last_session = {"store": store, "title": "今天的会", "started_at": datetime.now(),
                          "recorder": None, "translator": None}
     win._resolve_store_for_labeling = lambda: store
@@ -2852,49 +2442,8 @@ def test_label_speakers_runs_fast_path_then_opens_panel(win, qapp, monkeypatch, 
     assert _pump_until(qapp, lambda: bool(appmod.SpeakerLabelDialog.instances), timeout=5.0)
 
 
-def test_label_speakers_fast_failure_offers_slow_or_manual(win, qapp, monkeypatch, tmp_path):
-    """快速分人失败（没 token / 模型不可用）→ 才问要不要跑全量精修，默认「否」。"""
-    store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path, boom="没有声纹模型")
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
-                         "recorder": None, "translator": None}
-    win._resolve_store_for_labeling = lambda: store
-    asked = []
-    monkeypatch.setattr(appmod.QMessageBox, "question",
-                        staticmethod(lambda *a, **k: asked.append(a[2])
-                                     or appmod.QMessageBox.StandardButton.No))
-    manual = []
-    monkeypatch.setattr(appmod.MainWindow, "_label_segments_by_hand",
-                        lambda self, s: manual.append(s))
-    slow = []
-    monkeypatch.setattr(appmod.MainWindow, "_run_label_job",
-                        lambda self, *a, **k: slow.append(a))
-
-    win._label_speakers()
-
-    assert _pump_until(qapp, lambda: bool(asked), timeout=10.0), "失败后没问用户"
-    assert "全量精修" in asked[0] and "0.5~1.5 倍" in asked[0]   # 把「很慢」说清楚
-    assert not slow, "默认应选否，不该自己跑全量精修"
-    assert _pump_until(qapp, lambda: bool(manual), timeout=5.0)  # 退回逐句手工标注
 
 
-def test_label_speakers_fast_failure_can_choose_slow(win, qapp, monkeypatch, tmp_path):
-    """用户在兜底提问里选「是」→ 才跑全量 pyannote 精修。"""
-    store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path, boom="模型不可用")
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
-                         "recorder": None, "translator": None}
-    win._resolve_store_for_labeling = lambda: store
-    monkeypatch.setattr(appmod.QMessageBox, "question",
-                        staticmethod(lambda *a, **k: appmod.QMessageBox.StandardButton.Yes))
-    slow = []
-    monkeypatch.setattr(appmod.MainWindow, "_run_label_job",
-                        lambda self, *a, **k: slow.append(a))
-
-    win._label_speakers()
-
-    assert _pump_until(qapp, lambda: bool(slow), timeout=10.0)
-    assert slow[0][1] is store and slow[0][0] == wav
 
 
 def test_rename_reexport_is_local_and_costs_no_tokens(win, qapp, monkeypatch, tmp_path):
@@ -2946,7 +2495,7 @@ def test_fast_diarize_store_persists_vectors_for_panel_and_learning(
     （回归：只回填名字不回填向量时，面板里没认出来的人永远学不进库。）
     """
     store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path)
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
+    win.settings = dataclasses.replace(win.settings)
     win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
                          "recorder": None, "translator": None}
 
@@ -2957,31 +2506,6 @@ def test_fast_diarize_store_persists_vectors_for_panel_and_learning(
     assert win._pending_vectors.get("SPEAKER_00") is not None
 
 
-def test_fast_label_worker_crash_restores_button_and_reports(win, qapp, monkeypatch, tmp_path):
-    """分人线程里冒出任何异常：按钮要回到可用状态 + 发出失败信号（不能卡在「分人中…」）。"""
-    store, wav, calls = _install_fast_label_doubles(monkeypatch, tmp_path)
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
-    win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
-                         "recorder": None, "translator": None}
-
-    def _boom(*a, **k):
-        raise ValueError("向量维度不对")
-
-    monkeypatch.setattr(appmod.MainWindow, "_fast_diarize_store", _boom)
-    failed, diarized = [], []
-    win.bridge.fast_label_failed.connect(failed.append)
-    win.bridge.diarized.connect(lambda ok, msg: diarized.append((ok, msg)))
-    # 失败信号会弹「要不要全量精修」：打桩成「否」+ 手工标注也打桩
-    monkeypatch.setattr(appmod.QMessageBox, "question",
-                        staticmethod(lambda *a, **k: appmod.QMessageBox.StandardButton.No))
-    monkeypatch.setattr(appmod.MainWindow, "_label_segments_by_hand", lambda self, s: None)
-
-    win._run_fast_label_job(wav, store)
-
-    assert _pump_until(qapp, lambda: bool(failed), timeout=10.0)
-    assert "向量维度不对" in failed[0]
-    assert win.label_btn.isEnabled() and win.label_btn.text() == "复核发言人"
-    assert not diarized
 
 
 def test_current_store_follows_the_chosen_meeting(win, tmp_path):
@@ -3042,7 +2566,7 @@ def test_fast_diarize_passes_tracks_to_worker(win, monkeypatch, tmp_path):
     loop.write_bytes(b"RIFF" + b"\x00" * 40)
     store, _, calls = _install_fast_label_doubles(monkeypatch, tmp_path)
     monkeypatch.setattr(appmod.MainWindow, "_audio_for_store", lambda self, s: wav)
-    win.settings = dataclasses.replace(win.settings, hf_token="hf_faketoken")
+    win.settings = dataclasses.replace(win.settings)
     win._last_session = {"store": store, "title": "t", "started_at": datetime.now(),
                          "recorder": None, "translator": None}
 

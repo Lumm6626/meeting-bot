@@ -22,8 +22,8 @@ import numpy as np
 def _settings(**over):
     from meeting_bot.config import Settings
     base = dict(opencode_base_url="https://x", opencode_api_key="sk-test",
-                translate_model="m1", minutes_model="m2", whisper_model="medium",
-                hf_token="", output_dir=None, root=None, deepgram_api_key="dg_test")
+                translate_model="m1", minutes_model="m2",
+                output_dir=None, root=None, deepgram_api_key="dg_test")
     base.update(over)
     return Settings(**base)
 

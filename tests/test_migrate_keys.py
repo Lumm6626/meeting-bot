@@ -36,7 +36,7 @@ def env_file(tmp_path):
         "OPENCODE_BASE_URL=https://example.invalid/v1",
         "OPENCODE_API_KEY=sk-secret",
         "GROQ_API_KEY=gsk-secret",
-        "HF_TOKEN=hf_secret",
+        "DEEPGRAM_API_KEY=dg-secret",
         "TRANSLATE_MODEL=m1",
         "",
     ]), encoding="utf-8")
@@ -56,7 +56,7 @@ def test_migrates_values_and_blanks_env(migrate, env_file, monkeypatch):
     assert written == {
         "opencode_api_key": "sk-secret",
         "groq_api_key": "gsk-secret",
-        "hf_token": "hf_secret",
+        "deepgram_api_key": "dg-secret",
     }
     text = env_file.read_text(encoding="utf-8")
     assert "sk-secret" not in text and "gsk-secret" not in text and "hf_secret" not in text

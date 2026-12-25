@@ -41,7 +41,15 @@ DEDUPE_SIMILARITY = 0.999
 OUTLIER_CLUSTER_SIMILARITY = 0.45
 
 # 声纹模型与「每段 / 每人」的取音上限（见 compute_speaker_embeddings）
-EMBED_MODEL = "pyannote/wespeaker-voxceleb-resnet34-LM"
+# 2026-12-25 换成 sherpa-onnx 的 ONNX 声纹模型：不用 torch/pyannote（venv 从 2.2GB → 0.5GB，
+# 子进程内存 ~900MB → ~200MB），也不用 HF_TOKEN / 三个模型点 Agree：
+# 模型直接放 <项目根>/models/speaker-embedding/（安装脚本能下）。
+# 精度实测（用户复核过的 7 场 27 条向量、留一法）：CAM++ 同人/别人最像 0.66/0.45（中位），
+# 比原来的 pyannote wespeaker-resnet34（0.62/0.47）略好，3 秒 73ms/段。
+EMBED_MODEL = "wespeaker_en_voxceleb_CAM++.onnx"
+EMBED_MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+                   "speaker-recongition-models/wespeaker_en_voxceleb_CAM++.onnx")
+SPEAKER_MODEL_DIR = "models/speaker-embedding"
 SEGMENT_SECONDS = 20.0
 TOTAL_SECONDS = 60.0
 
@@ -397,102 +405,77 @@ def _plan_segments(spans) -> dict[str, list[tuple[float, float]]]:
         used[label] = used.get(label, 0.0) + (end - start)
     return plan
 
-# 模型只加载一次：一次会议几百段都走同一个实例（加载一次 ~10 秒，别每次重来）
-_EMBEDDER = None
-_BATCH_EMBEDDER = None
+# 模型只加载一次：一次会议几百段都走同一个实例
+_EXTRACTOR = None
 
-def _load_embed_model(token: str | None = None):
-    """加载 wespeaker 声纹模型，兼容新旧 huggingface_hub。
 
-    pyannote 3.x 内部固定用 ``use_auth_token=`` 调 ``hf_hub_download``，而
-    huggingface_hub ≥1.0 把这个参数改名为 ``token``：直接调用会抛 TypeError
-    （pyannote 没兜住，因为它只对 RepositoryNotFoundError 做了处理）。这里先按
-    常规写法试一次，不行就自己用新 API 把权重取回本地缓存、再让 pyannote 从
-    本地文件加载 —— 只影响本模块，不改全局、不动 pyannote。
-    """
-    from pyannote.audio import Model
+def speaker_model_path() -> Path:
+    """声纹模型文件路径（<项目根>/models/speaker-embedding/<EMBED_MODEL>）。"""
+    return Path(PROJECT_ROOT) / SPEAKER_MODEL_DIR / EMBED_MODEL
 
+
+def speaker_model_ready() -> bool:
+    """声纹模型是否就位（没就位 = 分人/声纹认人用不了，其余功能照常）。"""
     try:
-        model = Model.from_pretrained(EMBED_MODEL, use_auth_token=token)
-        if model is not None:
-            return model
-    except TypeError:
-        pass                    # 新版 hub 不认 use_auth_token：走下面的本地加载
-    from huggingface_hub import hf_hub_download
-    weights = hf_hub_download(EMBED_MODEL, "pytorch_model.bin", token=token)
-    return Model.from_pretrained(weights)
+        return speaker_model_path().is_file()
+    except OSError:
+        return False
+
+
+def _load_extractor():
+    """惰性构造 sherpa-onnx 声纹提取器（onnxruntime，不 import torch/pyannote）。
+
+    sherpa-onnx 的 SpeakerEmbeddingExtractor 吃 16kHz 单声道 float32；
+    ``create_stream() → accept_waveform() → input_finished() → compute()``。
+    """
+    global _EXTRACTOR
+    if _EXTRACTOR is not None:
+        return _EXTRACTOR
+    path = speaker_model_path()
+    if not path.is_file():
+        raise RuntimeError(
+            f"声纹模型不在：{path}（运行 scripts/fetch_models.py 下载，"
+            f"或把 {EMBED_MODEL} 放到该目录）")
+    import sherpa_onnx
+
+    config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+        model=str(path), num_threads=4, debug=False)
+    _EXTRACTOR = sherpa_onnx.SpeakerEmbeddingExtractor(config)
+    return _EXTRACTOR
+
+
+
 
 def _build_embedder(token: str | None = None):
-    """惰性构造 wespeaker 声纹模型 → ``fn(chunk, sr) -> np.ndarray``。
+    """惰性构造声纹模型 → ``fn(chunk, sr) -> np.ndarray``。
 
-    只在真要算声纹时才 import pyannote/torch（顶层 import 会让启动慢十几秒，见
-    app.py 的 _ensure_heavy）。token 缺省取环境变量 HF_TOKEN（密钥在 Windows
-    凭据管理器里时由调用方传进来）：模型页需先点 Agree，缓存命中后离线也能用。
+    ``token`` 只为兼容老调用方保留（ONNX 模型不需要 HF token）。
     """
-    global _EMBEDDER
-    if _EMBEDDER is not None:
-        return _EMBEDDER
-    import torch
-    from pyannote.audio import Inference
-
-    token = (token or os.getenv("HF_TOKEN") or "").strip() or None
-    model = _load_embed_model(token)
-    if model is None:
-        raise RuntimeError("声纹模型不可用")
-    inference = Inference(model, window="whole")
+    extractor = _load_extractor()
 
     def _embed(chunk, sample_rate: int) -> np.ndarray:
-        waveform = torch.from_numpy(np.asarray(chunk, dtype=np.float32)).unsqueeze(0)
-        out = inference({"waveform": waveform, "sample_rate": int(sample_rate)})
-        return np.asarray(out, dtype=np.float32).ravel()
+        samples = np.asarray(chunk, dtype=np.float32).ravel()
+        stream = extractor.create_stream()
+        stream.accept_waveform(int(sample_rate), samples)
+        stream.input_finished()
+        return np.asarray(extractor.compute(stream), dtype=np.float32).ravel()
 
-    _EMBEDDER = _embed
-    return _EMBEDDER
+    return _embed
 
 
 def _build_batch_embedder(token: str | None = None, batch_size: int = 16):
-    """惰性构造**批量**声纹模型 → ``fn(chunks, sr) -> list[np.ndarray]``。
+    """兼容老签名：返回 ``fn(chunks, sr) -> list[np.ndarray]``（内部逐条跑 ONNX）。
 
-    为什么要批量：同一台 CPU 上逐条前向 500ms/段（小批量抄不饱 14 个线程），
-    批量 16 段只要 141ms/段（实测）—— 会开 779 句的会，413 段向量从 3.5 分钟→ 1 分钟。
-
-    两个硬约束（踩过）：
-    - **同一批的 chunk 必须等长**（torch 要 stack 成 (B,1,T)）；
-    - **绝不能把长短不一的片段补零后混批**：实测 2 秒片段补到 3 秒，向量余弦只有
-      0.22（几乎变成另一段声音）→ 只能按长度分桶、桶内等长再批量（只剪不补）。
-    批量与逐条的向量实测余弦 = 1.000（数值一致）。
+    sherpa-onnx 的 extractor 是单条推理（3 秒 73ms，比原来 torch 批量 141ms 还快），
+    所以不需要凑等长批次，也不用担心「补零把向量带偏」。
     """
-    global _BATCH_EMBEDDER
-    if _BATCH_EMBEDDER is not None:
-        return _BATCH_EMBEDDER
-    import torch
-
-    model = _load_embed_model(token or (os.getenv("HF_TOKEN") or "").strip() or None)
-    if model is None:
-        raise RuntimeError("声纹模型不可用")
-    model.eval()
+    embed = _build_embedder(token)
 
     def _embed_batch(chunks, sample_rate: int) -> list[np.ndarray]:
-        out: list[np.ndarray] = []
-        size = max(1, int(batch_size))
-        for i in range(0, len(chunks), size):
-            part = list(chunks[i:i + size])
-            widths = {len(c) for c in part}
-            if len(widths) != 1 or 0 in widths:
-                # 不等长就 stack 不起来；也绝不偷偷截断（那会把向量带偏）——
-                # 抛出去让调用方按长度分桶或退回逐条
-                raise ValueError(f"批量声纹要求同一批等长，收到 {sorted(widths)}")
-            width = widths.pop()
-            arr = np.stack([np.asarray(c, dtype=np.float32) for c in part])
-            with torch.no_grad():
-                wave = torch.from_numpy(arr).unsqueeze(1)      # (B, 1, T)
-                res = model(wave)
-            res = res.reshape(len(part), -1).cpu().numpy().astype(np.float32)
-            out.extend(res)
-        return out
+        return [embed(chunk, sample_rate) for chunk in chunks]
 
-    _BATCH_EMBEDDER = _embed_batch
-    return _BATCH_EMBEDDER
+    return _embed_batch
+
 
 def compute_speaker_embeddings(audio, sample_rate: int, spans,
                                embed_fn=None, token: str | None = None

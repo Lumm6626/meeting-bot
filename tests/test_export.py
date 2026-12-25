@@ -13,7 +13,7 @@ _ILLEGAL_CHARS = set('/:*?"<>|') | {chr(92)}
 
 def _settings(tmp_path):
     from meeting_bot.config import Settings
-    return Settings("https://x", "sk-test", "m1", "m2", "medium", "", tmp_path / "会议记录", tmp_path)
+    return Settings("https://x", "sk-test", "m1", "m2", tmp_path / "会议记录", tmp_path)
 
 
 def _docx_text(path):

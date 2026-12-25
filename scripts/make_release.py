@@ -38,9 +38,8 @@ if hasattr(sys.stdout, "buffer"):
 # 打进「模型种子」的东西：(源路径, 包内相对路径)
 MODEL_SEEDS = (
     ("models/sense-voice", "models-seed/sense-voice"),
-    ("cache/huggingface/hub/models--Systran--faster-whisper-small",
-     "models-seed/huggingface/hub/models--Systran--faster-whisper-small"),
-    ("cache/torch/pyannote", "models-seed/torch/pyannote"),
+    ("models/speaker-embedding", "models-seed/speaker-embedding"),
+    ("models/silero-vad", "models-seed/silero-vad"),
 )
 
 
@@ -96,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="生成发布包")
     parser.add_argument("--out", default=str(ROOT / "dist"))
     parser.add_argument("--with-models-seed", action="store_true",
-                        help="带上模型种子（SenseVoice + whisper-small + 声纹模型，约 720MB）")
+                        help="带上模型种子（SenseVoice 229MB + 声纹 28MB + VAD 2MB ≈ 260MB）")
     parser.add_argument("--with-wheels", action="store_true",
                         help="带上离线依赖 wheel（约 1.3GB，内网机器也能装）")
     args = parser.parse_args(argv)

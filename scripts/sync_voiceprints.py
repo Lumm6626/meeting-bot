@@ -54,11 +54,9 @@ def main(argv: list[str] | None = None) -> int:
     client = None
     if args.compute:
         from meeting_bot.diarize_client import FastDiarizer
-        from meeting_bot.config import load_settings
         from meeting_bot.audio_clip import find_tracks
 
-        settings = load_settings()
-        client = FastDiarizer(token=str(getattr(settings, "hf_token", "") or ""))
+        client = FastDiarizer()
 
         def compute(wav, spans):                     # noqa: ANN001
             tracks = {k: str(v) for k, v in find_tracks(wav).items()}

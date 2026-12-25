@@ -357,8 +357,9 @@ def test_player_falls_back_to_winsound_when_stream_cannot_open(monkeypatch):
 
     player = ClipPlayer(ready_timeout=0.5)
     player.prepare({"A": _dc_pcm(frames=1600)})            # 0.1 秒
-    # 反复问直到就绪：机器很忙时线程启动 + import numpy 可能慢一两秒（偶发假失败）
-    assert _wait(lambda: player.ensure_ready(0.5), timeout=20.0) is True   # 主路起不来 → 备用路可用
+    # 等后台线程报出失败（别用 ensure_ready 的超时路径：机器忙时线程启动可能慢半秒）
+    assert _wait(lambda: bool(player.last_error), timeout=20.0), "主路打不开必须报错"
+    assert player.ensure_ready(0.0) is True                # 主路起不来 → 备用路可用
     assert "播放器" in player.last_error
     assert player.backend == "winsound"
 

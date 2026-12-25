@@ -7,7 +7,7 @@
 还能事后「听一段录音就知道这句话是谁说的」，并记住每个人的声音（声纹库，只存本机）。
 
 
-【一、装它（约 5~10 分钟，只需做一次）】
+【一、装它（约 3~5 分钟，只需做一次）】
 1. 装 Python 3.12
    下载：https://www.python.org/downloads/release/python-3128/
    安装时**务必勾选** "Add python.exe to PATH"
@@ -17,9 +17,9 @@
    它会依次做 6 件事（全自动，中间只有一步要你填 key）：
    ① 找 Python 3.12
    ② 建运行环境 .venv
-   ③ 装依赖（约 1GB，走国内镜像；如果文件夹里有 wheels\ 就离线装）
+   ③ 装依赖（约 250MB，走国内镜像；如果文件夹里有 wheels\ 就离线装）
    ④ 首次配置向导：按提示填 2~3 个 key（见下）
-   ⑤ 准备模型（如果文件夹里有 模型种子\ 就直接拷，没有就自动下载 229MB）
+   ⑤ 准备模型（如果文件夹里有 模型种子\ 就直接拷，没有就自动下载 ≈260MB）
    ⑥ 在桌面建「会议翻译助手」快捷方式
 
 3. 需要准备的 key（配置向导里会引导填）
@@ -31,12 +31,7 @@
         https://console.deepgram.com → 注册 → API Keys
       · 或 Groq（免费层 100 次/天）https://console.groq.com → API keys
       · 都不填 = 本地 SenseVoice（免费无配额，延迟 1~3 秒，模型 229MB）
-   c) HuggingFace token —— 可选，只有「区分谁在说话 / 声纹认人」才需要
-      · 注册 https://huggingface.co → Settings → Access Tokens → 新建（hf_ 开头）
-      · 并在下面三个页面各点一次 Agree：
-        https://huggingface.co/pyannote/speaker-diarization-3.1
-        https://huggingface.co/pyannote/segmentation-3.0
-        https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM
+   （说话人区分 / 声纹认人不需要再配 token：声纹模型安装脚本会自动下载）
    key 会存进 Windows 凭据管理器（凭据管理器 → Windows 凭据 → meeting-bot），
    .env 里不留明文，可以放心备份。
 

@@ -34,10 +34,14 @@ MAX_WINDOW = 6.0           # 每段最多取 6s（实测 5s 起推理明显变�
 # 两个簇的质心余弦 ≥ 0.62 就并成一簇。实测（200 段真实会议音频）：
 # 0.72 会把同一个人拆成几十个单段簇，0.62 得到 6~9 簇，与参会人数吻合。
 CLUSTER_THRESHOLD = 0.62
-CLUSTER_KNOWN_THRESHOLD = 0.78   # 簇平均向量比对声纹库的阈值（簇比单段稳，可略松）
-SEGMENT_KNOWN_THRESHOLD = 0.82   # 单段认人的阈值（再加簇级一致性校验，见 classify）
+CLUSTER_KNOWN_THRESHOLD = 0.75   # 簇平均向量比对声纹库的阈值（簇比单段稳，可略松）
+SEGMENT_KNOWN_THRESHOLD = 0.78   # 单段认人的阈值（再加簇级一致性校验 + 边际，见 classify）
 MIN_VOTES_RATIO = 0.6      # 簇内至少 60% 的片段投给同一个名字才算认出来
-STRONG_CENTROID = 0.85     # 质心相似度足够高时，一个人也能直接命名（不必投票）
+STRONG_CENTROID = 0.80     # 质心相似度足够高时，一个人也能直接命名（不必投票）
+# 「两个名字都很像」就不自动认：声纹实测里有人天生嗓子像（Ciel Wang ↔ Dolores
+# Carrillo Arroyo 互比 0.84）—— 阈值再高也分不开，只能留给人工。要求第一名比第二名
+# 高出这么多才算认出来（留一验证：0.78 阈值 + 0.20 边际 → 自动认 0 错）。
+AMBIGUITY_MARGIN = 0.20
 
 
 @dataclass
@@ -122,8 +126,13 @@ def _mean_vector(vectors: list[np.ndarray]) -> np.ndarray | None:
     return _unit(np.mean(np.stack(vectors, axis=0), axis=0))
 
 
-def _match(library, vector, threshold: float) -> tuple[str, float]:
-    """库比对，异常一律当「认不出」（认人是增强项，不能拖垮标注）。"""
+def _match(library, vector, threshold: float,
+           margin: float = AMBIGUITY_MARGIN) -> tuple[str, float]:
+    """库比对，异常一律当「认不出」（认人是增强项，不能拖垮标注）。
+
+    ``margin``：第一名要比第二名高出这么多才算认出来 —— 声音相近的两位同事（实测
+    有人互比 0.84）不管阈值怎么设都会互认，只能交给复核面板里人耳定。
+    """
     if library is None or vector is None:
         return "", 0.0
     try:
@@ -134,7 +143,10 @@ def _match(library, vector, threshold: float) -> tuple[str, float]:
         return "", 0.0
     try:
         name, score = str(hits[0][0]), float(hits[0][1])
+        runner_up = float(hits[1][1]) if len(hits) > 1 else -1.0
     except (IndexError, TypeError, ValueError):
+        return "", 0.0
+    if margin > 0 and len(hits) > 1 and (score - runner_up) < margin:
         return "", 0.0
     return name, score
 

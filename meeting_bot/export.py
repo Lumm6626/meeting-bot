@@ -141,6 +141,30 @@ def _set_paragraph_text(paragraph, text: str) -> None:
         run.text = ""
 
 
+def read_minutes_text(path: Path | str) -> str:
+    """把 纪要.docx 读成可读纯文本（标题段落前加「# 」，段间空行）。
+
+    给面板里的「会议纪要」预览用：看一眼纪要内容不该非得开 Word。
+    读不出来（文件损坏 / 不是 docx）直接抛异常，由调用方决定怎么提示。
+    """
+    doc = Document(str(path))
+    lines: list[str] = []
+    for paragraph in _iter_paragraphs(doc):
+        text = (paragraph.text or "").strip()
+        if not text:
+            continue
+        style = getattr(getattr(paragraph, "style", None), "name", "") or ""
+        if style == "Title" or style.startswith("Heading"):
+            if lines:
+                lines.append("")
+            lines.append(f"# {text}")
+            lines.append("")
+        else:
+            lines.append(text)
+            lines.append("")
+    return "\n".join(lines).strip()
+
+
 def patch_minutes_names(path: Path, renames: dict[str, str]) -> bool:
     """把纪要里出现的旧显示名就地换成新名字（本地改 docx，**不调 LLM、零 token**）。
 

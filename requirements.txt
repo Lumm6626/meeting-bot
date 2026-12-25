@@ -1,19 +1,16 @@
-# 语音识别（Windows pip 默认装 CPU 版 torch）
-faster-whisper==1.1.1
-torch==2.5.1
-torchaudio==2.5.1
-# 说话人聚类
-pyannote.audio==3.3.2
-# pyannote 3.x 内部仍用 use_auth_token，huggingface_hub>=1.0 已移除该参数
-huggingface_hub==0.26.5
+# 2026-12-25 瘦身：去掉 torch / torchaudio / pyannote.audio / faster-whisper /
+# silero-vad(pip)（venv 2.2GB → 约 0.4GB，子进程内存 ~900MB → ~200MB）。模型全改 ONNX：
+#   - 声纹（分说话人/认熟人）：sherpa-onnx SpeakerEmbeddingExtractor + CAM++ onnx
+#   - 语音识别（本地）：sherpa-onnx SenseVoice（原来就有）
+#   - 语音活动检测 VAD：onnxruntime 直接跑 silero_vad.onnx
+
+# 语音识别（本地 SenseVoice，ONNX 子进程）
+sherpa-onnx==2.0.4
+# VAD + 声纹（都是 ONNX，走 onnxruntime）
+onnxruntime==1.20.1
 # 音频捕获（WASAPI loopback）
 soundcard==0.4.3
-# 语音活动检测
-silero-vad==5.1.2
-onnxruntime==1.20.1
-# 本地 SenseVoice 识别引擎（ASR_PROVIDER=sensevoice / 回退；无配额、RTF≈0.12）
-sherpa-onnx==2.0.4
-# 翻译（OpenAI 兼容接口，连 OpenCode Go）
+# 翻译（OpenAI 兼容接口）
 openai==1.57.0
 # Deepgram adapter 直接用的 HTTP 客户端（openai 也会带它；显式声明以防上游变更）
 httpx>=0.23,<1

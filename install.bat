@@ -10,7 +10,7 @@ rem comes from the Python steps below (they set UTF-8 themselves).
 
 echo ============================================================
 echo   Meeting Bot - one-click installer
-echo   ~5-10 min (downloading ~1GB deps + ~229MB model)
+echo   ~3-5 min (deps ~250MB + models ~260MB)
 echo ============================================================
 echo.
 
@@ -111,13 +111,13 @@ echo [5/6] Preparing models ...
 if not exist "models-seed\" goto MODELS_FETCH
 echo       models-seed\ found: copying (no download needed)
 if exist "models-seed\sense-voice" xcopy /E /I /Y /Q "models-seed\sense-voice" "models\sense-voice" >nul
-if exist "models-seed\huggingface" xcopy /E /I /Y /Q "models-seed\huggingface" "cache\huggingface" >nul
-if exist "models-seed\torch" xcopy /E /I /Y /Q "models-seed\torch" "cache\torch" >nul
+if exist "models-seed\speaker-embedding" xcopy /E /I /Y /Q "models-seed\speaker-embedding" "models\speaker-embedding" >nul
+if exist "models-seed\silero-vad" xcopy /E /I /Y /Q "models-seed\silero-vad" "models\silero-vad" >nul
 echo       models ready
 goto MODELS_OK
 
 :MODELS_FETCH
-.venv\Scripts\python scripts\fetch_models.py --hf
+.venv\Scripts\python scripts\fetch_models.py
 goto MODELS_OK
 
 :MODELS_OK

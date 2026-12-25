@@ -1,25 +1,24 @@
 # -*- coding: utf-8 -*-
 """下载本机要用的模型（装好依赖后由 ``安装.bat`` 调；也可以自己单跑）。
 
-两件事，按需做：
+三份模型，全都是 ONNX（不再需要 HF token / 三个模型点 Agree）：
 
-1. **SenseVoice**（必下，229MB）：本地语音识别引擎（无配额、零成本，默认回退链的
-   最后一环）。走 ``HF_ENDPOINT``（默认 hf-mirror.com，国内官方 CDN 常被墙）；
-2. **HuggingFace 模型**（可选，要 token）：说话人声纹模型（wespeaker）和本地
-   faster-whisper（``ASR_PROVIDER=local`` 才需要）。
+1. **SenseVoice**（229MB）→ ``models/sense-voice/``：本地语音识别（无配额、零成本，
+   回退链最后一环）；走 ``HF_ENDPOINT``（默认 hf-mirror.com）；
+2. **声纹模型 CAM++**（28MB）→ ``models/speaker-embedding/``：分说话人 / 认熟人
+   （sherpa-onnx 用；GitHub release 下载）；
+3. **silero VAD**（2.3MB）→ ``models/silero-vad/``：切句（onnxruntime 直接跑）。
 
 用法::
 
-    python scripts/fetch_models.py                # 只下 SenseVoice
-    python scripts/fetch_models.py --hf           # 顺带下 HF 模型（读 .env / 环境变量里的 HF_TOKEN）
-    python scripts/fetch_models.py --check        # 只检查缺什么（不下载）
+    python scripts/fetch_models.py            # 缺哪个下哪个
+    python scripts/fetch_models.py --check    # 只检查缺什么（不下载）
 """
 from __future__ import annotations
 
 import argparse
 import io
 import os
-import shutil
 import sys
 import urllib.request
 from pathlib import Path
@@ -32,27 +31,14 @@ if hasattr(sys.stdout, "buffer"):
 
 SENSEVOICE_REPO = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
 SENSEVOICE_FILES = ("model.int8.onnx", "tokens.txt")
-HF_EMBED_MODEL = "pyannote/wespeaker-voxceleb-resnet34-LM"
-HF_WHISPER_REPO = "Systran/faster-whisper-small"
+SPEAKER_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+               "speaker-recongition-models/wespeaker_en_voxceleb_CAM++.onnx")
+VAD_URL = ("https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/"
+           "data/silero_vad.onnx")
 
 
 def _endpoint() -> str:
-    raw = (os.getenv("HF_ENDPOINT") or "").strip() or "https://hf-mirror.com"
-    return raw.rstrip("/")
-
-
-def _sensevoice_dir() -> Path:
-    """与 app 一致：SENSEVOICE_MODEL_DIR 或 <项目根>/models/sense-voice。"""
-    try:
-        from meeting_bot.config import load_settings
-
-        raw = (getattr(load_settings(), "sense_voice_model_dir", "") or "").strip()
-        if raw:
-            path = Path(raw)
-            return path if path.is_absolute() else ROOT / raw
-    except Exception:
-        pass
-    return ROOT / "models" / "sense-voice"
+    return ((os.getenv("HF_ENDPOINT") or "").strip() or "https://hf-mirror.com").rstrip("/")
 
 
 def _download(url: str, target: Path, timeout: float = 60.0, retries: int = 3) -> bool:
@@ -89,104 +75,41 @@ def _download(url: str, target: Path, timeout: float = 60.0, retries: int = 3) -
     return False
 
 
-def fetch_sensevoice(check_only: bool = False) -> bool:
-    """SenseVoice 的两个文件（缺哪个下哪个）。返回是否齐全。"""
-    directory = _sensevoice_dir()
-    missing = [name for name in SENSEVOICE_FILES if not (directory / name).is_file()]
-    if not missing:
-        print(f"SenseVoice 模型已在：{directory}")
-        return True
-    if check_only:
-        print(f"缺 SenseVoice 模型（{directory}）：{', '.join(missing)}")
-        return False
-    print(f"下载 SenseVoice 模型 → {directory}（共约 229MB）")
-    ok = True
-    for name in missing:
-        url = f"{_endpoint()}/{SENSEVOICE_REPO}/resolve/main/{name}"
-        ok = _download(url, directory / name) and ok
-    if ok:
-        print("SenseVoice 模型就绪")
-    else:
-        print("⚠ SenseVoice 模型没下全：本地识别（sensevoice / local）会不可用，"
-              "云端识别（groq / deepgram）不受影响")
-    return ok
+def _targets() -> list[tuple[str, Path, str]]:
+    """(说明, 目标文件, 下载地址)：缺哪个下哪个。"""
+    from meeting_bot.voiceprints import EMBED_MODEL, speaker_model_path
+    from meeting_bot.vad import SILERO_ONNX
 
-
-def _hf_token() -> str:
-    token = (os.getenv("HF_TOKEN") or "").strip()
-    if token:
-        return token
-    try:
-        from meeting_bot.config import load_settings
-
-        return str(getattr(load_settings(), "hf_token", "") or "").strip()
-    except Exception:
-        return ""
-
-
-def _hf_home() -> Path:
-    raw = (os.getenv("HF_HOME") or "").strip()
-    if raw:
-        return Path(raw)
-    try:
-        from meeting_bot.config import load_settings
-
-        raw = (getattr(load_settings(), "hf_home", "") or "").strip()
-        if raw:
-            path = Path(raw)
-            return path if path.is_absolute() else ROOT / path
-    except Exception:
-        pass
-    return ROOT / "cache" / "huggingface"
-
-
-def fetch_hf_models(check_only: bool = False) -> bool:
-    """说话人声纹模型 + 本地 whisper-small（要 HF token；huggingface_hub 必须在 venv 里）。"""
-    token = _hf_token()
-    if not token:
-        print("没有 HF_TOKEN：跳过 HuggingFace 模型（分人/本地 whisper 用不了，"
-              "其余功能照旧）")
-        return True
-    try:
-        from huggingface_hub import hf_hub_download
-    except Exception as e:
-        print(f"⚠ 装不了 huggingface_hub：{e}")
-        return False
-    os.environ.setdefault("HF_ENDPOINT", _endpoint())
-    cache = _hf_home()
-    files = ((HF_EMBED_MODEL, "pytorch_model.bin"),)
-    ok = True
-    for repo, filename in files:
-        try:
-            if check_only:
-                print(f"（检查）需要 {repo}/{filename}")
-                continue
-            print(f"下载 {repo}/{filename} …")
-            hf_hub_download(repo_id=repo, filename=filename, token=token,
-                            cache_dir=str(cache / "hub"))
-        except Exception as e:
-            print(f"⚠ {repo} 下载失败：{e}")
-            ok = False
-    if not check_only:
-        try:
-            from faster_whisper import download_model
-
-            print("下载本地 whisper-small（只有 ASR_PROVIDER=local 才用到）…")
-            download_model("small", cache_dir=str(cache / "hub"))
-        except Exception as e:
-            print(f"（本地 whisper 没下成，不影响云端识别：{e}）")
-    return ok
+    sense_dir = ROOT / "models" / "sense-voice"
+    out = [(f"SenseVoice/{name}",
+            sense_dir / name,
+            f"{_endpoint()}/{SENSEVOICE_REPO}/resolve/main/{name}")
+           for name in SENSEVOICE_FILES]
+    out.append((EMBED_MODEL, speaker_model_path(), SPEAKER_URL))
+    out.append(("silero_vad.onnx", Path(SILERO_ONNX), VAD_URL))
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="下载本机要用的模型")
-    parser.add_argument("--hf", action="store_true", help="顺带下 HuggingFace 模型（要 token）")
+    parser = argparse.ArgumentParser(description="下载本机要用的模型（都是 ONNX，不需要 token）")
     parser.add_argument("--check", action="store_true", help="只检查缺什么，不下载")
     args = parser.parse_args(argv)
 
-    ok = fetch_sensevoice(check_only=args.check)
-    if args.hf:
-        ok = fetch_hf_models(check_only=args.check) and ok
+    ok = True
+    for label, target, url in _targets():
+        if target.is_file() and target.stat().st_size > 0:
+            print(f"已有：{label}（{target.stat().st_size // 1024} KB）")
+            continue
+        if args.check:
+            print(f"缺：{label} → {target}")
+            ok = False
+            continue
+        print(f"下载 {label} …")
+        if not _download(url, target):
+            print(f"⚠ {label} 没下成（可手动下载放到 {target}）")
+            ok = False
+    if ok:
+        print("模型齐全（SenseVoice 识别 + CAM++ 声纹 + silero VAD）")
     return 0 if ok else 1
 
 
