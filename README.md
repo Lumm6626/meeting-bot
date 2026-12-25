@@ -329,7 +329,7 @@ MIT License，见 [LICENSE](LICENSE)。
 
 ```bash
 python scripts/make_release.py                     # 小包（≈1MB，同事装的时候联网下依赖/模型）
-python scripts/make_release.py --with-models-seed  # 带模型种子（≈720MB/zip 607MB，装的时候不用下模型）
+python scripts/make_release.py --with-models-seed  # 带模型种子（≈259MB/zip 181MB，装的时候不用下模型）
 python scripts/make_release.py --with-wheels       # 带离线依赖 wheel（≈1.3GB，内网机器也能装）
 ```
 
