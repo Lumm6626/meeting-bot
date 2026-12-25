@@ -25,7 +25,8 @@ from .voiceprints import speaker_model_ready
 from .capture import AudioCapture, CaptureError
 from .config import (PROJECT_ROOT, ConfigError, Settings, load_settings,
                      secrets_source)
-from .export import export_all, meeting_dir, patch_minutes_names, write_transcript
+from .export import (export_all, meeting_dir, meeting_title_from_dirname,
+                     patch_minutes_names, write_transcript)
 from .logging_setup import setup_logging
 from .subtitle import SubtitleWindow
 from .minutes_dialog import MinutesViewerDialog, list_minutes
@@ -309,6 +310,34 @@ QLineEdit {
 QLineEdit:focus {
     border: 1px solid $ACCENT_A;
 }
+/* 通用按钮（弹窗里的 OK/取消、纪要窗口按钮等未指定 role 的按钮）：
+   不加这条时它们沿用系统浅灰底 + 全局浅色字 → 「灰底白字」完全看不清
+   （用户实测反馈）。这里统一深底浅字，禁用态也有足够对比度。 */
+QPushButton {
+    background-color: $SURFACE;
+    border: 1px solid $BORDER_STRONG;
+    border-radius: 8px;
+    padding: 8px 18px;
+    color: $TEXT;
+    min-width: 76px;
+}
+QPushButton:hover {
+    background-color: #2A3247;
+    border: 1px solid $ACCENT_B;
+    color: #FFFFFF;
+}
+QPushButton:pressed {
+    background-color: #1D2A3C;
+    border: 1px solid $ACCENT_A;
+}
+QPushButton:focus {
+    border: 1px solid $ACCENT_A;
+}
+QPushButton:disabled {
+    background-color: #2A3040;
+    border: 1px solid #3D4457;
+    color: #98A1B5;
+}
 QPushButton[role="primary"] {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 $ACCENT_A, stop:1 $ACCENT_B);
     border: none;
@@ -316,6 +345,7 @@ QPushButton[role="primary"] {
     padding: 12px;
     color: #FFFFFF;
     font-weight: bold;
+    min-width: 0px;
 }
 QPushButton[role="primary"]:hover {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #3B8DEE, stop:1 #2FC9CB);
@@ -324,8 +354,9 @@ QPushButton[role="primary"]:pressed {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #2368BC, stop:1 #18999B);
 }
 QPushButton[role="primary"]:disabled {
-    background: $DISABLED;
-    color: #79819A;
+    background: #2E3547;
+    border: none;
+    color: #9AA3B8;   /* 禁用但能读（原 #79819A 在 #3A4052 上只有 ~2.4:1） */
 }
 QPushButton[role="secondary"] {
     background: transparent;
@@ -333,6 +364,7 @@ QPushButton[role="secondary"] {
     border-radius: 8px;
     padding: 12px;
     color: $TEXT;
+    min-width: 0px;
 }
 QPushButton[role="secondary"]:hover {
     border: 1px solid $ACCENT_B;
@@ -343,8 +375,9 @@ QPushButton[role="secondary"]:pressed {
     background-color: rgba(42, 125, 225, 0.14);
 }
 QPushButton[role="secondary"]:disabled {
-    border: 1px solid $DISABLED;
-    color: #6C7488;
+    border: 1px solid #3D4457;
+    background-color: transparent;
+    color: #98A1B5;   /* 禁用但能读（原 #6C7488 在深底上只有 ~2.9:1） */
 }
 QTableWidget {
     background-color: $SURFACE;
@@ -438,6 +471,20 @@ QScrollBar::handle:vertical {
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
+}
+/* 横向滚动条也要暗色：纪要列表 / 表格溢出时系统默认的浅灰滚动条在深色界面里特别刺眼 */
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: $BORDER_STRONG;
+    border-radius: 5px;
+    min-width: 24px;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
 }
 """).substitute(BG=BG, SURFACE=SURFACE, BORDER=BORDER, BORDER_STRONG=BORDER_STRONG,
                 TEXT=TEXT, MUTED=MUTED, ACCENT_A=ACCENT_A, ACCENT_B=ACCENT_B,
@@ -663,10 +710,14 @@ class MainWindow(QMainWindow):
         self.start_btn.setProperty("role", "primary")
         self.start_btn.setFixedHeight(44)
         self.start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.start_btn.setToolTip(
+            "开始录制：捕获声音 → 实时中文字幕；结束后自动生成逐字稿 + 会议纪要")
         self.stop_btn = QPushButton("结束并生成纪要")
         self.stop_btn.setProperty("role", "secondary")
         self.stop_btn.setFixedHeight(44)
         self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_btn.setToolTip(
+            "结束本次会议并生成逐字稿 + 会议纪要（开始录制后才可用）")
         self.stop_btn.setEnabled(False)
         # 「标注说话人」独立动作：会后（或重启后对上一场）随时可重跑，可指定人数
         self.label_btn = QPushButton("复核发言人")
@@ -674,8 +725,9 @@ class MainWindow(QMainWindow):
         self.label_btn.setFixedHeight(44)
         self.label_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.label_btn.setToolTip(
-            "复核发言人：先选一场会议（当前场次或任意历史会议）→ 每位参会者一张卡，"
-            "点「▶ 听一段」放那场的录音确认是谁；填一次名字整场一起改，这个声音也学进声纹库")
+            "复核发言人（录过一场会议后可用）：先选一场会议（当前场次或任意历史会议）→ "
+            "每位参会者一张卡，点「▶ 听一段」放那场的录音确认是谁；"
+            "填一次名字整场一起改，这个声音也学进声纹库")
         self.label_btn.setEnabled(False)
         # 「会议纪要」入口：列出所有已生成的纪要（纪要.docx），点一条直接看内容
         self.minutes_btn = QPushButton("会议纪要")
@@ -684,7 +736,7 @@ class MainWindow(QMainWindow):
         self.minutes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.minutes_btn.setToolTip(
             "会议纪要：列出所有已生成的会议纪要（按会议时间倒序），"
-            "点一条就在窗口里看内容；也可以调 Word/WPS 看原排版")
+            "点一条就在窗口里看内容；可重命名会议，也可调 Word/WPS 看原排版")
         row.addWidget(self.start_btn, 1)
         row.addWidget(self.stop_btn, 1)
         row.addWidget(self.label_btn, 0)
@@ -1481,6 +1533,28 @@ class MainWindow(QMainWindow):
             return
         dlg = MinutesViewerDialog(picks, parent=self)
         dlg.exec()
+        renamed = getattr(dlg, "renamed", None)
+        if renamed:
+            self._sync_renamed_session(renamed)
+            self.status.setText(f"会议已重命名：{renamed['new_title']}")
+
+    def _sync_renamed_session(self, renamed: dict) -> None:
+        """在纪要窗口里改了会议名 → 当前场次标题跟着改。
+
+        不改的话，之后在「复核发言人」里改名重导时 ``_reexport_local`` 还会拿
+        旧标题调 ``meeting_dir``，于是在旧名字下再建一个目录（同一个会有两份）。
+        """
+        session = getattr(self, "_last_session", None)
+        if not isinstance(session, dict):
+            return
+        title = str(session.get("title") or "")
+        new_dir = str(renamed.get("new_dir") or "")
+        if not title or not new_dir:
+            return
+        if (title == renamed.get("old_dir")
+                or title == renamed.get("old_title")
+                or meeting_title_from_dirname(title) == renamed.get("old_title")):
+            session["title"] = new_dir
 
     def _label_speakers(self) -> None:
         """主入口：**复核 / 标注发言人**（选会议 → 分人 → 一位一张卡 → 听声音填名字）。

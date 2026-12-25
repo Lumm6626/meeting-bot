@@ -1881,6 +1881,67 @@ def test_auto_terms_injected_into_prompt(monkeypatch, qapp, tmp_path):
     assert "复合药房" in rec_settings.asr_prompt
 
 
+def _qss_rule(qss: str, selector: str) -> str:
+    """取出 QSS 里某个选择器的属性块（找不到直接 fail，样式被人删了能报出来）。"""
+    m = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", qss)
+    assert m, f"QSS 缺少规则：{selector}"
+    return m.group(1)
+
+
+def _qss_color(block: str, key: str) -> str:
+    """从属性块里取颜色（支持 background / background-color: #RRGGBB）。"""
+    m = re.search(rf"(?:^|[;\s]){key}\s*:\s*(#[0-9A-Fa-f]{{6}})", block)
+    assert m, f"属性块里没有 {key} 的颜色：{block}"
+    return m.group(1).upper()
+
+
+def _contrast(fg: str, bg: str) -> float:
+    """WCAG 对比度（正文可读性门槛 4.5:1）。"""
+    def _lum(hex_color: str) -> float:
+        r, g, b = (int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        def _lin(c: float) -> float:
+            return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+        return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+    a, b = _lum(fg), _lum(bg)
+    hi, lo = max(a, b), min(a, b)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_buttons_have_readable_styles_including_disabled(win):
+    """所有按钮都要深底浅字，**禁用态也要看得清**（用户反馈：灰底白字看不清）。
+
+    四类按钮逐一定验对比度 ≥ 4.5:1：① 通用 QPushButton（弹窗 OK/取消、纪要窗口
+    等未指定 role 的）可用 + 禁用；② 主按钮禁用；③ 次按钮禁用。
+    旧配色实测：次按钮禁用 #6C7488 在深底上只有 ~2.9:1、主按钮禁用 ~2.4:1。
+    """
+    qss = win.styleSheet()
+    bg = _qss_color(_qss_rule(qss, "QMainWindow, QWidget#central"), "background-color")
+
+    # ① 通用按钮：系统灰底 + 浅字的根因就在这里（没这条规则 QPushButton 会用原生灰底）
+    normal = _qss_rule(qss, "QPushButton")
+    assert _contrast(_qss_color(normal, "color"),
+                     _qss_color(normal, "background-color")) >= 4.5
+    disabled = _qss_rule(qss, "QPushButton:disabled")
+    assert _contrast(_qss_color(disabled, "color"),
+                     _qss_color(disabled, "background-color")) >= 4.5
+
+    # ② 主按钮禁用态
+    p_dis = _qss_rule(qss, 'QPushButton[role="primary"]:disabled')
+    assert _contrast(_qss_color(p_dis, "color"),
+                     _qss_color(p_dis, "background")) >= 4.5
+    # ③ 次按钮禁用态（背景透明 → 对主背景色算）
+    s_dis = _qss_rule(qss, 'QPushButton[role="secondary"]:disabled')
+    assert _contrast(_qss_color(s_dis, "color"), bg) >= 4.5
+
+
+def test_main_buttons_explain_when_disabled(win):
+    """禁用按钮都有 tooltip 说清楚为什么不可点/什么时候可用。"""
+    assert "开始录制后才可用" in win.stop_btn.toolTip()
+    assert "录过一场会议后可用" in win.label_btn.toolTip()
+    assert win.start_btn.toolTip()
+    assert win.minutes_btn.toolTip()
+
+
 def test_input_dialogs_are_dark_themed(win, qapp):
     """弹窗（选会议/填人数）必须继承暗色主题：浅字深底，否则看不清（用户实测反馈）。
 

@@ -2,6 +2,8 @@
 """导出：逐字稿 Markdown + 纪要 Word。"""
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 from datetime import datetime
@@ -10,11 +12,21 @@ from pathlib import Path
 from docx import Document
 
 from .config import Settings
-from .transcript import TranscriptStore
+from .transcript import TranscriptStore, journal_meta
 from .translator import MinutesResult, TranslationError, Translator
+
+logger = logging.getLogger(__name__)
 
 MINUTES_FAILED_SUMMARY = "（纪要生成失败，请查看逐字稿）"
 NO_TRANSLATOR_SUMMARY = "（翻译接口不可用，未生成纪要）"
+
+# 录制工作区（会议日志 rec_*.jsonl 所在地，与 app.RECORDING_DIR 保持一致）
+RECORDING_DIRNAME = ".recording"
+TRANSCRIPT_FILENAME = "逐字稿.md"
+# 场次目录名开头的日期时间：meeting_dir 生成「2026-12-22 15_27 - 标题」
+# 或「2026-12-22_1527_标题」（老版本）；两种分隔符都认，时:分之间的分隔符可缺省。
+MEETING_TIME_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[ _]+(\d{2})[_:：\-]?(\d{2})")
 
 
 def _safe_title(title: str) -> str:
@@ -214,6 +226,207 @@ def patch_minutes_names(path: Path, renames: dict[str, str]) -> bool:
             pass
         return False
     return True
+
+
+def meeting_time_from_name(name: str) -> datetime | None:
+    """从场次目录名开头解析会议时间（「2026-12-22 15_27 - 标题」→ 15:27）。
+
+    解析不出返回 None（手动改过名的目录），由调用方回落文件 mtime。
+    """
+    m = MEETING_TIME_RE.match(str(name or ""))
+    if not m:
+        return None
+    try:
+        return datetime(*(int(g) for g in m.groups()))
+    except ValueError:
+        return None
+
+
+def _atomic_write_text(target: Path, text: str) -> None:
+    """先写临时文件再替换：写一半失败（磁盘满/被占用）不把原文件弄成半截。"""
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(str(tmp), str(target))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def patch_minutes_title(path: Path | str, new_title: str) -> bool:
+    """把纪要文档的一级标题（第一个标题段）换成 new_title。
+
+    就地改 docx（零 token）；文件不存在 / 打不开 / 没有标题段 → False（不抛）。
+    """
+    target = Path(path)
+    if not target.is_file():
+        return False
+    try:
+        doc = Document(str(target))
+    except Exception:
+        return False
+    heading = None
+    for paragraph in doc.paragraphs:
+        style = getattr(getattr(paragraph, "style", None), "name", "") or ""
+        if style == "Title" or style.startswith("Heading"):
+            heading = paragraph
+            break
+    if heading is None:
+        return False
+    _set_paragraph_text(heading, _xml_safe(new_title))
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        doc.save(str(tmp))
+        os.replace(str(tmp), str(target))
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def patch_transcript_title(path: Path | str, new_title: str) -> bool:
+    """把逐字稿 markdown 的第一行标题（「# 会议逐字稿：旧标题」）换成新标题。"""
+    target = Path(path)
+    if not target.is_file():
+        return False
+    try:
+        text = target.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith("#"):
+        return False
+    prefix = "# 会议逐字稿：" if lines[0].startswith("# 会议逐字稿：") else "# "
+    lines[0] = f"{prefix}{new_title}"
+    try:
+        _atomic_write_text(target, "\n".join(lines) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def _patch_journal_title(path: Path, new_title: str) -> bool:
+    """把会议日志 header 行的 title 换成新名字（复核发言人列表读的就是它）。
+
+    日志是追加式 JSONL，只改第一行 header 的 title，其余行原样不动；
+    找不到 header / 读写失败 → False（不抛）。
+    """
+    target = Path(path)
+    if not target.is_file():
+        return False
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    changed = False
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(ev, dict) or ev.get("t") != "header":
+            continue
+        ev["title"] = new_title
+        lines[i] = json.dumps(ev, ensure_ascii=False)
+        changed = True
+        break
+    if not changed:
+        return False
+    try:
+        _atomic_write_text(target, "\n".join(lines) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def _find_journal(recording_dir: Path, title: str,
+                  started: datetime | None) -> Path | None:
+    """找这场会议对应的日志：开始时间 ±3 分钟为准，标题相同优先。"""
+    if not recording_dir.is_dir():
+        return None
+    try:
+        candidates = sorted(recording_dir.glob("rec_*.jsonl"))
+    except OSError:
+        return None
+    by_time: list[Path] = []
+    for path in candidates:
+        j_title, j_started = journal_meta(path)
+        if started is not None and j_started is not None:
+            if abs((j_started - started).total_seconds()) > 180:
+                continue
+            if j_title == title:
+                return path
+            by_time.append(path)
+        elif j_title and j_title == title:
+            return path
+    return by_time[0] if len(by_time) == 1 else None
+
+
+def rename_meeting(minutes_path: Path | str, new_title: str) -> Path:
+    """给一场会议改名：场次目录 + 纪要标题 + 逐字稿标题 + 会议日志标题一起换。
+
+    返回改名后的 纪要.docx 路径。
+
+    为何四处都要改（少了一处就会出现两个名字）：
+    - **场次目录名**：面板「会议纪要」列表显示的就是它（带日期前缀，按时间排序）；
+    - **纪要.docx 的一级标题**：用 Word/WPS 打开时看到的标题；
+    - **逐字稿.md 的第一行标题**；
+    - **会议日志 header 的 title**：「复核发言人」的历史会议列表读的是它。
+
+    目录名保留开头的「日期 时间 -」（排序靠它），只换后面的标题；
+    目标目录已存在（撞名）抛 FileExistsError，不覆盖别人的文件；新标题为空抛 ValueError。
+    后面三处改不动只记日志、不阻断（目录已改成功，名字大致已经换掉）。
+    """
+    doc = Path(minutes_path)
+    directory = doc.parent
+    if not directory.is_dir():
+        raise FileNotFoundError(f"找不到会议目录：{directory}")
+    title = str(new_title or "").strip()
+    if not title:
+        raise ValueError("新名称不能为空")
+    safe = _safe_title(title)
+    m = MEETING_TIME_RE.match(directory.name)
+    new_name = (f"{directory.name[:m.end()]} - {safe}" if m else safe)
+    if new_name == directory.name:
+        return doc                          # 名字没变：什么都不用做
+    target = directory.with_name(new_name)
+    if target.exists():
+        raise FileExistsError(f"已有同名会议：{new_name}")
+    old_time = meeting_time_from_name(directory.name)
+    old_title = meeting_title_from_dirname(directory.name)
+    directory.rename(target)
+    new_doc = target / doc.name
+    if not patch_minutes_title(new_doc, safe):
+        logger.warning("改纪要标题失败：%s", new_doc)
+    if not patch_transcript_title(target / TRANSCRIPT_FILENAME, safe):
+        logger.warning("改逐字稿标题失败：%s", target / TRANSCRIPT_FILENAME)
+    journal = _find_journal(target.parent / RECORDING_DIRNAME, old_title, old_time)
+    if journal is not None and not _patch_journal_title(journal, safe):
+        logger.warning("改会议日志标题失败：%s", journal)
+    return new_doc
+
+
+def meeting_title_from_dirname(name: str | Path) -> str:
+    """场次目录名去掉开头日期时间后的标题部分（「2026-12-22 15_27 - 周会」→ 周会）。
+
+    没有日期前缀（手动改过名）时原样返回。
+    """
+    text = Path(str(name)).name
+    m = MEETING_TIME_RE.match(text)
+    if m:
+        rest = text[m.end():].strip(" -_·|")
+        if rest:
+            return rest
+    return text
 
 
 def export_all(store: TranscriptStore, settings: Settings, title: str,
